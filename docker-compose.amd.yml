@@ -1,0 +1,33 @@
+# AMD build (ROCm). Linux hosts only: Docker Desktop on Windows can't pass
+# AMD GPUs into containers. The host needs the amdgpu kernel driver (part of
+# any recent kernel); ROCm itself is installed inside the container.
+#
+# Rename this file to docker-compose.yml before starting.
+#
+# The container joins whichever host group owns the GPU device files by
+# itself, so the device permissions need no configuring.
+
+name: cuckoo
+
+services:
+  scribe:
+    image: ghcr.io/fuxxociety/cuckoo-livescribe:amd
+    build:
+      context: .
+      target: amd
+    restart: on-failure
+    init: true
+    stop_grace_period: 30s
+    devices:
+      - /dev/kfd
+      - /dev/dri
+    volumes:
+      - cuckoo-deps-amd:/deps
+      - whisper-models:/models
+      # Learned voiceprints and bot settings. Back it up like any folder; keep it private.
+      - ./data:/data
+      - ./config:/config:ro
+
+volumes:
+  cuckoo-deps-amd:
+  whisper-models:

@@ -1,0 +1,34 @@
+[project]
+name = "cuckoo-scribe-worker"
+version = "0.1.0"
+description = "faster-whisper transcription worker for the Cuckoo Discord scribe bot"
+license = "GPL-3.0-or-later"
+# 3.12 only: the AMD build's CTranslate2 wheel and the container's library
+# paths are built for it.
+requires-python = ">=3.12,<3.13"
+# No lockfile: each install takes the newest versions inside these ranges.
+# The upper bounds keep a new major release from changing things unseen.
+dependencies = [
+    "faster-whisper>=1.1.1,<2",
+    "numpy>=1.26,<3",
+    "scipy>=1.13,<2",
+    # Voice + intent learning (all CPU, no torch):
+    "onnxruntime>=1.20,<2",          # runs the speaker and text embedding models
+    "tokenizers>=0.20,<1",           # MiniLM tokenizer
+    "huggingface-hub>=0.25,<3",      # model downloads into the /models volume
+    "kaldi-native-fbank>=1.20,<2",   # filterbank features for the speaker model
+    "praat-parselmouth>=0.4.4,<0.5", # pitch, HNR, jitter, shimmer (GPLv3)
+    "scikit-learn>=1.5,<2",          # classifiers + clustering
+]
+
+[project.optional-dependencies]
+# NVIDIA build: CUDA 12 runtime libraries for CTranslate2 (cuBLAS + cuDNN 9).
+# Installing them from pip avoids a system-wide CUDA toolkit; the worker adds
+# their DLL folders to the search path on Windows.
+# 12.9.3+ ships Linux-only wheels; 12.9.2.10 is the newest with win_amd64.
+# (The AMD build installs AMD's ROCm runtime and CTranslate2's ROCm wheel
+# instead; see docker-entrypoint.sh.)
+cuda = [
+    "nvidia-cublas-cu12>=12.4,<=12.9.2.10; sys_platform == 'win32' or sys_platform == 'linux'",
+    "nvidia-cudnn-cu12>=9,<10; sys_platform == 'win32' or sys_platform == 'linux'",
+]

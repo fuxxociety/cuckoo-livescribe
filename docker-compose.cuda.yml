@@ -1,0 +1,30 @@
+# NVIDIA build. Rename this file to docker-compose.yml before starting.
+# For AMD GPUs use docker-compose.amd.yml instead.
+name: cuckoo
+
+services:
+  scribe:
+    image: ghcr.io/fuxxociety/cuckoo-livescribe:cuda
+    build:
+      context: .
+      target: cuda
+    restart: on-failure
+    init: true
+    stop_grace_period: 30s
+    volumes:
+      - cuckoo-deps:/deps
+      - whisper-models:/models
+      # Learned voiceprints and bot settings. Back it up like any folder; keep it private.
+      - ./data:/data
+      - ./config:/config:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  cuckoo-deps:
+  whisper-models:

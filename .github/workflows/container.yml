@@ -1,0 +1,113 @@
+# Builds both Cuckoo images: the NVIDIA (CUDA) build and the AMD (ROCm) build.
+#
+# Pushes to main and pull requests: build both, to check they still build.
+# Nothing is published.
+#
+# A version tag (git tag v1.2.3 && git push origin v1.2.3) publishes a
+# release:
+#   ghcr.io/<owner>/<repo>:1.2.3-cuda, :cuda, :latest   NVIDIA build
+#   ghcr.io/<owner>/<repo>:1.2.3-amd,  :amd             AMD build
+# plus a GitHub release with install notes and the changes since the last one.
+name: container
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # publish to ghcr.io with the built-in GITHUB_TOKEN
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [cuda, amd]
+    env:
+      RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Image tags
+        id: tags
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if [ "$RELEASE" = "true" ]; then
+            version="${GITHUB_REF_NAME#v}"
+            tags="$image:$version-${{ matrix.variant }},$image:${{ matrix.variant }}"
+            [ "${{ matrix.variant }}" = "cuda" ] && tags="$tags,$image:latest"
+          else
+            tags="$image:ci-${{ matrix.variant }}"
+          fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+          echo "$tags" | tr ',' '\n'
+
+      - name: Log in to ghcr.io
+        if: env.RELEASE == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build${{ env.RELEASE == 'true' && ' and push' || '' }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.variant }}
+          platforms: linux/amd64
+          push: ${{ env.RELEASE == 'true' }}
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=GPL-3.0-or-later
+            org.opencontainers.image.description=Cuckoo Discord scribe (${{ matrix.variant == 'cuda' && 'NVIDIA CUDA' || 'AMD ROCm' }} build)
+          cache-from: type=gha,scope=${{ matrix.variant }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.variant }}
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the GitHub release
+    steps:
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          version="${GITHUB_REF_NAME#v}"
+          cat > notes.md <<EOF
+          ## Images
+
+          | GPU | Image | Compose file (rename to \`docker-compose.yml\`) |
+          |---|---|---|
+          | NVIDIA (Windows or Linux) | \`$image:$version-cuda\` | \`docker-compose.cuda.yml\` |
+          | AMD (Linux only) | \`$image:$version-amd\` | \`docker-compose.amd.yml\` |
+
+          Start with \`docker compose up -d\`. To update an existing install:
+          \`docker compose pull\`, then \`docker compose up -d\`. The \`:cuda\` / \`:amd\`
+          tags always point at the newest release.
+
+          The first start downloads the GPU runtime and Python packages (3 GB for
+          NVIDIA, 5 GB for AMD) into a Docker volume; later updates download only
+          what changed.
+          EOF
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --title "Cuckoo $version" --notes-file notes.md --generate-notes --verify-tag

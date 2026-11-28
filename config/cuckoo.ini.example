@@ -1,0 +1,93 @@
+; Cuckoo settings. Copy this file to cuckoo.ini (in this folder) and fill it in.
+; cuckoo.ini holds the bot token: keep it private, never commit it.
+;
+; Format: "key = value" under a [section]. Lines starting with ; or # are
+; comments. Settings left out use the defaults shown here.
+
+[discord]
+; The bot and where it works. All four are required.
+; Bot token: https://discord.com/developers/applications -> your app -> Bot -> Reset Token
+token =
+; Right-click the server / channel in Discord (Developer Mode on) -> Copy ID
+server =
+; Voice channel the table plays in (watched for auto-join, default for /cuckoo start)
+voice_channel =
+; Text channel the live transcript is posted to
+scribe_channel =
+
+[group]
+; Who runs the table. Right-click a user in Discord -> Copy User ID.
+; The DM's user ID (required). Labeled "DM" in the transcript; can set /cuckoo sessionday.
+dm =
+; Bot admins: user IDs allowed to run admin commands (/cuckoo sessionday) without
+; being the DM. Optional; comma-separated. The DM and anyone with Manage Server
+; can always run them.
+admins =
+
+[players]
+; One "Discord user ID = character name" per line. Unlisted users show their Discord name.
+111111111111111111 = Thorin
+222222222222222222 = Elowen
+
+[activation]
+; When Cuckoo joins and leaves the voice channel by itself.
+; Join automatically when at least min_users people (bots excluded) are in the
+; voice channel, but only on the day(s) set with /cuckoo sessionday.
+; /cuckoo start and /cuckoo stop always work.
+auto_join = true
+min_users = 3
+; Leave this many seconds after the last person (bots excluded) leaves the voice
+; channel. Dropping below min_users mid-session doesn't make it leave.
+leave_after_sec = 60
+; Each day's transcript goes in a "Session YYYY-MM-DD" thread in the scribe
+; channel; rejoining the same day continues that thread. Dated in this time zone.
+timezone = America/Chicago
+
+[audio]
+; How speech is cut into lines.
+; A speaker's line ends after this much silence
+silence_ms = 700
+; Long monologues are cut (at the quietest moment) after this many seconds
+max_utterance_sec = 25
+; Sounds shorter than this are ignored (coughs, mic bumps)
+min_utterance_ms = 350
+
+[whisper]
+; Speech-to-text.
+; medium.en (default), large-v3-turbo, large-v3, small.en ...
+model = medium.en
+; cuda for any GPU (AMD too: Whisper's runtime uses the same name), or cpu
+device = cuda
+compute_type = float16
+language = en
+beam_size = 5
+; Campaign vocabulary: names Whisper would otherwise misspell. A plain sentence
+; or a comma list, kept short (Whisper only reads ~200 tokens of it).
+prompt = Dungeons and Dragons session. Names: Strahd, Barovia, Ireena, Vallaki.
+; Running without Docker only: a python.exe to run the worker with instead of "uv run"
+; python_exe = C:\path\to\worker\.venv\Scripts\python.exe
+
+[amd]
+; AMD build only (docker-compose.amd.yml).
+; Run an unlisted card as a close supported relative, e.g. 10.3.0 for RX 6000
+; cards other than gfx1030/1031/1032/1035. Leave unset normally.
+; gfx_override =
+
+[learning]
+; Learning in- vs out-of-character speech and put-on voices.
+; Set to off for transcription only.
+enabled = on
+; Spoken triggers (comma lists; case and punctuation ignored). A trigger labels
+; its line, and carries over to a continuation starting within mode_continue_sec.
+triggers_ooc = out of character, above table, ooc, table talk
+triggers_ic = in character, back in character, my character says
+; A line starting with one of these is out of character ("DM, can I...")
+triggers_ooc_prefix = dm
+mode_continue_sec = 3
+; Learned tags appear only when held-out precision reaches this
+tag_confidence = 0.95
+; Labels of each kind (in and out of character) before the intent model may tag at all
+intent_min_labels = 300
+; A put-on voice must recur in this many sessions, with this many lines
+voice_min_sessions = 8
+voice_min_lines = 100
