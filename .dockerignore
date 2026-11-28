@@ -1,9 +1,0 @@
-*.env
-config
-data
-.git
-node_modules
-worker/.venv
-**/__pycache__
-logs
-README.md
