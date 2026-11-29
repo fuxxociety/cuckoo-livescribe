@@ -106,9 +106,20 @@ export class Transcriber extends EventEmitter {
     if (msg.type === 'ready') {
       this.state = 'ready';
       this.info = msg;
-      log.info(`transcription worker ready: ${msg.model} on ${msg.device} (${msg.compute_type})`);
+      log.info(
+        msg.on_demand
+          ? `transcription worker ready: ${msg.model} (${msg.compute_type}) goes onto ${msg.device} only while a session runs`
+          : `transcription worker ready: ${msg.model} on ${msg.device} (${msg.compute_type})`,
+      );
       if (msg.warning) log.warn(msg.warning);
       this.emit('ready', msg);
+      return;
+    }
+    if (msg.type === 'whisper') {
+      // Whisper loaded somewhere other than at startup (e.g. fell back to the CPU).
+      this.info = { ...this.info, device: msg.device, compute_type: msg.compute_type };
+      if (msg.warning) log.warn(msg.warning);
+      else log.info(`Whisper is on ${msg.device} (${msg.compute_type}) again`);
       return;
     }
     const entry = this.pending.get(msg.id);

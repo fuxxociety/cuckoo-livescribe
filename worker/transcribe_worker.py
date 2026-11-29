@@ -15,7 +15,14 @@ Control requests have a "type" and no audio (see handle_control): campaign,
 drop_campaign, session_start, session_end, retrain, link, label, status,
 voices, rename_voice, line, name_line, message_lines, delete_lines, edit_line.
 Each gets {"type": "ack", "id": ..., ...}.
-On startup, once the model is loaded: {"type": "ready", "model": ..., ...}
+On startup, once the model files are on disk and checked: {"type": "ready", "model": ..., ...}
+If a later load ends up elsewhere (e.g. on the CPU): {"type": "whisper", "device", "compute_type", "warning"}
+
+The GPU is used only while transcribing. Whisper runs in a process of its own
+(WhisperHost), started when a session starts (or a line arrives) and ended
+UNLOAD_AFTER_SEC after the last session ends, which frees all of its GPU
+memory. At startup a throwaway process checks it once (about 2 s on the GPU).
+Learning runs on the CPU in this process and is always available.
 
 Run with --selftest to load the model, transcribe a second of silence, and exit.
 """
@@ -28,6 +35,7 @@ import math
 import os
 import struct
 import sys
+import threading
 import time
 
 PROTOCOL_OUT = sys.stdout
@@ -71,6 +79,7 @@ COMPUTE_TYPE = os.environ.get("WHISPER_COMPUTE_TYPE", "float16")
 LANGUAGE = os.environ.get("WHISPER_LANGUAGE", "en") or None
 BEAM_SIZE = int(os.environ.get("WHISPER_BEAM_SIZE", "5"))
 TARGET_RATE = 16000
+UNLOAD_AFTER_SEC = 30.0  # Whisper leaves the GPU this long after the last session ends
 
 # Phrases Whisper invents on noise or near-silence. Dropped only when they are
 # the entire utterance.
@@ -222,8 +231,11 @@ def model_path() -> str:
         return path
 
 
-def load_model() -> tuple[WhisperModel, str, str, str | None]:
-    path = model_path()
+def load_model(path: str | None = None, cpu: bool = False) -> tuple[WhisperModel, str, str, str | None]:
+    """cpu: skip the GPU (the startup check found it unusable)."""
+    path = path or model_path()
+    if cpu:
+        return WhisperModel(path, device="cpu", compute_type="int8"), "cpu", "int8", None
     compute_type = COMPUTE_TYPE
     if DEVICE == "cpu" and ("16" in compute_type):
         # float16/bfloat16 are GPU-only; cuckoo.ini defaults to float16 for the GPU.
@@ -242,6 +254,207 @@ def load_model() -> tuple[WhisperModel, str, str, str | None]:
         )
         log(warning)
         return WhisperModel(path, device="cpu", compute_type="int8"), "cpu", "int8", warning
+
+
+def _whisper_process(conn, path: str, check: bool = False, cpu: bool = False) -> None:
+    """The Whisper process: loads the model, then transcribes (audio, prompt)
+    pairs until told to stop (None) or the pipe closes. With check, it only
+    loads the model and decodes a second of noise (so cuBLAS/cuDNN really
+    run), reports, and exits: the startup check, after which the GPU is free."""
+    os.dup2(2, 1)  # nothing from this process may reach the bot's protocol pipe
+    started = time.perf_counter()
+    device = "cpu" if cpu else DEVICE
+    try:
+        model, device, compute_type, warning = load_model(path, cpu)
+        if check:
+            noise = (np.random.default_rng(0).standard_normal(TARGET_RATE) * 0.01).astype(np.float32)
+            try:
+                list(model.transcribe(noise, language=LANGUAGE, beam_size=1, vad_filter=False)[0])
+            except Exception as exc:  # noqa: BLE001  loads on the GPU, but can't run there (e.g. cuBLAS missing)
+                if device == "cpu":
+                    raise
+                warning = (
+                    f"GPU found, but Whisper can't use it: {MODEL} loaded on {device} but failed to run ({exc}). "
+                    "Falling back to CPU int8; transcripts will lag behind a busy table."
+                )
+                del model
+                model, device, compute_type, _ = load_model(path, cpu=True)
+                list(model.transcribe(noise, language=LANGUAGE, beam_size=1, vad_filter=False)[0])
+    except StartupError as exc:
+        conn.send(("fatal", str(exc), exc.config))
+        return
+    except Exception as exc:  # noqa: BLE001  e.g. cuBLAS missing: found by the check's decode
+        conn.send(("fatal", f"Whisper failed on {device}: {exc}", False))
+        return
+    conn.send(("ready", device, compute_type, warning, round(time.perf_counter() - started, 1)))
+    if check:
+        return
+    while True:
+        try:
+            job = conn.recv()
+        except EOFError:
+            return
+        if job is None:
+            return
+        audio, prompt = job
+        try:
+            conn.send(("ok", transcribe(model, audio, prompt)))
+        except Exception as exc:  # noqa: BLE001  reported for this line; the model stays loaded
+            conn.send(("error", repr(exc)))
+
+
+def check_whisper(path: str) -> tuple[str, str, str | None]:
+    """Startup check: loads Whisper in a throwaway process and decodes a
+    second of noise, so GPU problems show at startup, not when a session
+    starts. The process exits right after, freeing the GPU. Returns (device,
+    compute_type, warning); raises StartupError if Whisper can't run at all."""
+    import multiprocessing as mp
+
+    ctx = mp.get_context("spawn")
+    conn, child = ctx.Pipe()
+    proc = ctx.Process(target=_whisper_process, args=(child, path, True), daemon=True)
+    proc.start()
+    child.close()
+    try:
+        msg = conn.recv()
+    except EOFError:
+        raise StartupError(f"Whisper crashed while loading {MODEL} on {DEVICE} (exit code {proc.exitcode}).") from None
+    finally:
+        proc.join(30)
+        if proc.is_alive():
+            proc.terminate()
+        conn.close()
+    if msg[0] == "fatal":
+        raise StartupError(msg[1], config=msg[2])
+    _, device, compute_type, warning, _seconds = msg
+    return device, compute_type, warning
+
+
+class WhisperHost:
+    """Whisper in a process of its own, so it holds the GPU only while needed.
+    Started by a session starting (warm) or a line to transcribe; ended once
+    no session is running and nothing was transcribed for UNLOAD_AFTER_SEC."""
+
+    def __init__(self, path: str, device: str, compute_type: str) -> None:
+        self.path = path
+        self.reported = (device, compute_type, None)  # what the bot was last told
+        self.proc = None
+        self.conn = None
+        self.ready = False
+        self.sessions: set[int] = set()
+        self.last_used = 0.0
+        self.lock = threading.RLock()
+        threading.Thread(target=self._idle_loop, daemon=True).start()
+
+    def _start(self) -> None:
+        import multiprocessing as mp
+
+        ctx = mp.get_context("spawn")
+        conn, child = ctx.Pipe()
+        # On the CPU from the start if the startup check found the GPU unusable.
+        cpu = self.reported[0] == "cpu" and DEVICE != "cpu"
+        proc = ctx.Process(target=_whisper_process, args=(child, self.path, False, cpu), daemon=True)
+        try:
+            proc.start()
+        except Exception:
+            conn.close()
+            raise
+        finally:
+            child.close()
+        self.proc, self.conn = proc, conn
+        self.ready = False
+        log(f"Loading Whisper ({MODEL}) onto {self.reported[0]} for a session.")
+
+    def _alive(self) -> bool:
+        return self.proc is not None and self.proc.is_alive()
+
+    def _stop(self, why: str | None = None) -> None:
+        if self.proc is None:
+            return
+        try:
+            self.conn.send(None)
+        except (OSError, ValueError):
+            pass
+        self.proc.join(10)
+        if self.proc.is_alive():
+            self.proc.terminate()
+            self.proc.join(5)
+        self.conn.close()
+        self.proc = self.conn = None
+        self.ready = False
+        if why:
+            log(f"Whisper unloaded ({why}); its GPU memory is free again.")
+
+    def _await_ready(self) -> None:
+        if self.ready:
+            return
+        msg = self.conn.recv()
+        if msg[0] == "fatal":
+            self._stop()
+            raise RuntimeError(msg[1])
+        _, device, compute_type, warning, seconds = msg
+        if warning:
+            log(warning)
+        log(f"Whisper loaded on {device} ({compute_type}) in {seconds}s.")
+        self.ready = True
+        if (device, compute_type, warning) != self.reported:
+            # E.g. the GPU stopped working since startup and this load fell back to the CPU.
+            self.reported = (device, compute_type, warning)
+            send({"type": "whisper", "device": device, "compute_type": compute_type, "warning": warning})
+
+    def warm(self, session_id: int | None = None) -> None:
+        """A session started: load Whisper now, while the bot joins voice."""
+        with self.lock:
+            if session_id is not None:
+                self.sessions.add(session_id)
+            self.last_used = time.monotonic()
+            if not self._alive():
+                if self.proc is not None:
+                    self._stop()
+                self._start()
+
+    def session_ended(self, session_id: int) -> None:
+        with self.lock:
+            self.sessions.discard(session_id)
+            self.last_used = time.monotonic()
+
+    def transcribe(self, audio: np.ndarray, prompt: str) -> str:
+        with self.lock:
+            self.last_used = time.monotonic()
+            for attempt in (1, 2):  # once more if the Whisper process had died
+                if not self._alive():
+                    if self.proc is not None:
+                        self._stop()
+                    self._start()
+                try:
+                    self._await_ready()
+                    self.conn.send((audio, prompt))
+                    kind, value = self.conn.recv()
+                    break
+                except (EOFError, OSError):
+                    self._stop()
+                    if attempt == 2:
+                        raise RuntimeError("the Whisper process stopped unexpectedly") from None
+                    log("The Whisper process stopped unexpectedly; starting it again.")
+            self.last_used = time.monotonic()
+            if kind == "error":
+                raise RuntimeError(value)
+            return value
+
+    def _idle_loop(self) -> None:
+        while True:
+            time.sleep(5)
+            try:
+                with self.lock:
+                    idle = time.monotonic() - self.last_used
+                    if self.proc is not None and not self.sessions and idle >= UNLOAD_AFTER_SEC:
+                        self._stop(f"no session for {UNLOAD_AFTER_SEC:.0f} s")
+            except Exception as exc:  # noqa: BLE001  this thread must keep running, or Whisper never unloads
+                log(f"unloading Whisper failed: {exc!r}")
+
+    def close(self) -> None:
+        with self.lock:
+            self._stop()
 
 
 def to_16k_mono(pcm: bytes, sample_rate: int, channels: int) -> np.ndarray:
@@ -372,7 +585,7 @@ def handle_control(learner, header: dict) -> dict:
     }
 
 
-def serve(model: WhisperModel, learner, learner_error: str | None) -> None:
+def serve(whisper: WhisperHost, learner, learner_error: str | None) -> None:
     stdin = sys.stdin.buffer
     while True:
         raw = read_exact(stdin, 4)
@@ -392,6 +605,11 @@ def serve(model: WhisperModel, learner, learner_error: str | None) -> None:
         started = time.perf_counter()
         try:
             kind = header.get("type", "transcribe")
+            # Sessions decide when Whisper holds the GPU (with learning on or off).
+            if kind == "session_start":
+                whisper.warm(int(header["session_id"]))
+            elif kind == "session_end":
+                whisper.session_ended(int(header["session_id"]))
             if kind != "transcribe":
                 if kind == "status" and learner is None:
                     send({"type": "ack", "id": req_id, "intent": f"learning {learner_error}", "voices": {}})
@@ -400,7 +618,7 @@ def serve(model: WhisperModel, learner, learner_error: str | None) -> None:
                 continue
 
             audio = to_16k_mono(pcm, int(header.get("sample_rate", 48000)), int(header.get("channels", 2)))
-            text = transcribe(model, audio, header.get("prompt", ""))
+            text = whisper.transcribe(audio, header.get("prompt", ""))
             whisper_s = time.perf_counter() - started
             reply = {"type": "result", "id": req_id, "text": text}
             # Guests (retain false) are only transcribed: nothing stored, nothing learned.
@@ -429,23 +647,13 @@ def serve(model: WhisperModel, learner, learner_error: str | None) -> None:
 
 def main() -> None:
     started = time.perf_counter()
-    try:
-        model, device, compute_type, warning = load_model()
-    except StartupError as exc:
-        log(f"ERROR: {exc}")
-        sys.exit(2 if exc.config else 1)
-    ready = {
-        "type": "ready",
-        "model": MODEL,
-        "device": device,
-        "compute_type": compute_type,
-        "load_seconds": round(time.perf_counter() - started, 1),
-    }
-    if warning:
-        ready["warning"] = warning
-
     if "--selftest" in sys.argv:
-        log(json.dumps(ready))
+        try:
+            model, device, compute_type, warning = load_model()
+        except StartupError as exc:
+            log(f"ERROR: {exc}")
+            sys.exit(2 if exc.config else 1)
+        log(json.dumps({"model": MODEL, "device": device, "compute_type": compute_type, "warning": warning}))
         # Low noise with VAD off, so the model (and cuBLAS/cuDNN) really runs.
         noise = (np.random.default_rng(0).standard_normal(TARGET_RATE * 2) * 0.01).astype(np.float32)
         t = time.perf_counter()
@@ -456,12 +664,35 @@ def main() -> None:
             sys.exit(1)
         return
 
+    # The model files are fetched (or updated) now, so a session can start
+    # quickly, and checked once on the GPU by a throwaway process; after that
+    # the model goes onto the GPU only while a session runs.
+    try:
+        path = model_path()
+        device, compute_type, warning = check_whisper(path)
+    except StartupError as exc:
+        log(f"ERROR: {exc}")
+        sys.exit(2 if exc.config else 1)
+    ready = {
+        "type": "ready",
+        "model": MODEL,
+        "device": device,
+        "compute_type": compute_type,
+        "on_demand": True,
+        "load_seconds": round(time.perf_counter() - started, 1),
+    }
+    if warning:
+        ready["warning"] = warning
     learner, learner_error = load_learner()
     ready["learning"] = learner is not None
     if learner_error:
         ready["warning"] = (ready.get("warning", "") + f" Learning {learner_error}.").strip()
+    whisper = WhisperHost(path, device, compute_type)
     send(ready)
-    serve(model, learner, learner_error)
+    try:
+        serve(whisper, learner, learner_error)
+    finally:
+        whisper.close()
 
 
 if __name__ == "__main__":

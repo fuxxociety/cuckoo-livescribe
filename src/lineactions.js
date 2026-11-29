@@ -57,6 +57,7 @@ export class LineActions {
     this.transcriber = transcriber;
     this.sync = syncCampaign; // tells the worker about a campaign's new names
     this.edits = new Map(); // user id -> Map(prompt DM id -> the edit waiting for a reply), oldest first
+    this.warned = new Set(); // scribe channels already told they lack Manage Messages
   }
 
   async #ask(fields) {
@@ -141,7 +142,7 @@ export class LineActions {
         const reply = await this.#ask({ type: 'delete_lines', utterance_ids: ids, campaign_id: c.id });
         if (!reply) log.warn(`[lines] ${ids.length} deleted line(s) in "${c.name}" are still in the learning data (transcriber unavailable)`);
       }
-      log.info(`[lines] ${manager ? 'a message' : `${mine.length} line(s)`} deleted in "${c.name}"${manager ? ' by a DM or admin' : ''}`);
+      log.info(`[lines] ${user.username} deleted ${manager ? 'a message' : `${mine.length} line(s)`} in "${c.name}"`);
     });
   }
 
@@ -197,6 +198,25 @@ export class LineActions {
       this.edits.set(user.id, mineEdits);
     } catch {
       await this.#notice(message, user, 'I couldn\'t send you a private message. Allow direct messages from this server\'s members, then react 📝 again.');
+    }
+  }
+
+  /** The edit is done: every 📝 on the line goes (everyone's; needs Manage Messages). */
+  async #clearEditReactions(message) {
+    const reaction = message.reactions?.cache.find((r) => r.emoji.name?.replace(/\uFE0F/g, '') === EDIT_EMOJI);
+    if (!reaction) return;
+    try {
+      await reaction.remove();
+    } catch (err) {
+      if (err.code !== 50013) return log.warn('could not clear the 📝 reactions on an edited line:', err.message);
+      // Missing Manage Messages: said once per channel, and the reactions stay.
+      const where = message.channel.parentId ?? message.channel.id;
+      if (this.warned.has(where)) return;
+      this.warned.add(where);
+      log.warn(
+        `Cuckoo needs Manage Messages in #${message.channel.parent?.name ?? where} to clear 📝 reactions after an edit; ` +
+          'give its role that permission there, or re-invite it with the link in the log.',
+      );
     }
   }
 
@@ -262,6 +282,7 @@ export class LineActions {
       } catch (err) {
         return { failed: err.message };
       }
+      await this.#clearEditReactions(message);
       return { url: message.url };
     });
     if (result.gone) {
@@ -282,7 +303,7 @@ export class LineActions {
     // Capitalized words the correction put in are names Whisper got wrong: it gets them in its prompt from now on.
     const learned = correctedNames(pick.raw, text);
     if (learned.length && this.db.learnWords(c.id, learned)) this.sync?.(c.id);
-    log.info(`[lines] a line edited in "${c.name}"`);
+    log.info(`[lines] ${dm.author.username} edited a line in "${c.name}"`);
     return say(`Edited: ${result.url}`);
   }
 }

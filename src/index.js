@@ -135,6 +135,12 @@ transcriber.on('ready', async () => {
     return; // it exited again; the next "ready" retries
   }
   transcriber.release();
+  // A worker restarted mid-session: tell it which sessions are running, so it keeps Whisper loaded for them.
+  for (const s of scheduler.sessions.values()) {
+    if (!s.ended && s.poster) { // past its own session_start (sent just before the poster is made)
+      transcriber.request({ type: 'session_start', session_id: s.sessionId, campaign_id: s.campaignId }).catch(() => {});
+    }
+  }
   maybeStartScheduler();
 });
 
@@ -195,8 +201,8 @@ client.on(Events.MessageReactionAdd, async (reaction, user) => {
     const reply = await transcriber.request({ type: 'label', message_id: message.id, label: REACTION_LABELS[emoji] });
     log.info(
       reply.updated
-        ? `[label] a line was marked ${REACTION_LABELS[emoji]}`
-        : `[label] ${emoji} on a message that isn't a single stored transcript line (ignored)`,
+        ? `[label] ${user.username} marked a line ${REACTION_LABELS[emoji]}`
+        : `[label] ${user.username}'s ${emoji} is on a message that isn't a single stored transcript line (ignored)`,
     );
   } catch (err) {
     log.warn('could not handle a reaction:', err.message);
@@ -348,7 +354,7 @@ async function statusCommand(interaction) {
   const member = await interaction.guild.members.fetch(interaction.user.id);
   const w = transcriber.info;
   const lines = [
-    `Transcriber: ${transcriber.state}${w ? ` (${w.model} on ${w.device}, ${w.compute_type})` : ''}, queue ${transcriber.queueLength}.`,
+    `Transcriber: ${transcriber.state}${w ? ` (${w.model} on ${w.device}, ${w.compute_type}${w.on_demand ? '; on the GPU only while a session runs' : ''})` : ''}, queue ${transcriber.queueLength}.`,
   ];
   const s = scheduler.live(interaction.guildId);
   const now = Date.now();

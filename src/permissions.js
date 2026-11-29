@@ -47,8 +47,10 @@ export const SCRIBE_NEEDS = [
   [PermissionFlagsBits.AddReactions, 'Add Reactions'], // the ✅ under a scribe-channel request
 ];
 // View, Send, Read History, Add Reactions, Connect, Create Public Threads,
-// Send in Threads, plus Manage Channels for creating scribe channels.
-export const INVITE_PERMISSIONS = '309238762576';
+// Send in Threads, plus Manage Channels for creating scribe channels and
+// Manage Messages for clearing 📝 reactions once an edit is done (optional:
+// without it the reactions just stay).
+export const INVITE_PERMISSIONS = '309238770768';
 export const inviteUrl = (appId) =>
   `https://discord.com/oauth2/authorize?client_id=${appId}&scope=bot+applications.commands&permissions=${INVITE_PERMISSIONS}`;
 // And the caller, so a DM can't point the bot at a channel they can't use.

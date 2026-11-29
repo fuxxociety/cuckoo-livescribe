@@ -236,7 +236,7 @@ export class LineNamer {
         ? ' Add them with **My character** and **My personas** in `/cuckoo setup`.'
         : ' Add them in `/cuckoo setup` → the campaign → Change… → Names.';
     if (!entries.length) throw new Refusal(`There are no ${dm ? 'NPC names' : `${self ? 'names of yours' : 'names for this player'}`} to pick from yet.${add}`);
-    return { c, message, speaker, dm, player, entries, whose, add, current: info.name };
+    return { c, message, speaker, dm, player, entries, whose, add, current: info.name, by: member.user?.username ?? member.id };
   }
 
   /** `wanted` as one of the line's names (any alias, any case), or null. */
@@ -269,7 +269,7 @@ export class LineNamer {
     if (reply.status !== 'ok') throw new Refusal('That line can\'t be named any more.');
     const own = line.player?.character && lower(line.player.character) === lower(name);
     await this.#relabel(line.message, own ? null : name);
-    log.info(`[voice] a line in "${line.c.name}" was named${reply.voice ? ', and its learned voice with it' : ''}`);
+    log.info(`[voice] ${line.by} named a line in "${line.c.name}"${reply.voice ? ', and its learned voice with it' : ''}`);
     if (own) return `Noted: that line is ${md(name)}, the character's own voice.`;
     if (!reply.voice) return `Named **${md(name)}**. Cuckoo hasn't learned this voice yet; once it recurs enough, its lines show as ${md(name)}.`;
     const known = `Named **${md(name)}**. Cuckoo already knows this voice${reply.lines ? ` (${reply.lines} lines)` : ''}`;

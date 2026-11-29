@@ -18,6 +18,9 @@ Discord voice (one encrypted stream per user)
 ## Requirements
 
 - **12 GB free disk space** for the Python packages, GPU runtime and models (see [Volumes](#volumes)).
+  Models download at startup, and a quick test run (a few seconds) catches GPU problems then.
+  After that, Whisper uses the GPU (about 2–3 GB of its memory) only while a session runs: it loads
+  in a second or two when one starts and leaves 30 s after the last one ends.
 - **GPU** with its drivers installed:
   * NVIDIA: GeForce RTX 2060 or newer (CUDA Compute Capability 7.5+), driver 525+.
   * AMD: Radeon RX 7600 or newer (RDNA 3 / ROCm).
@@ -51,13 +54,12 @@ Without Docker (NVIDIA only): Node 24.15+ and uv, then `npm install`, `npm run s
 With the bot running:
 
 1. **Invite it:** open the link the bot logs at startup (or
-   `https://discord.com/oauth2/authorize?client_id=YOUR_APP_ID&scope=bot+applications.commands&permissions=309238762576`)
-   and pick the server. Needs Manage Server there. Servers invited with an older link need Manage
-   Channels and Add Reactions added to the bot's role.
+   `https://discord.com/oauth2/authorize?client_id=YOUR_APP_ID&scope=bot+applications.commands&permissions=309238770768`)
+   and pick the server. Needs Manage Server there.
 2. **Create the campaign:** `/cuckoo setup` → **New campaign**: a name, and how many of its DMs and
    players must be in voice before Cuckoo joins.
 3. **Channels** (in the campaign's **Change…** menu): pick the voice channel, then the scribe
-   channel, or use **Create scribe channel**. React ✅ to Cuckoo's request in the scribe channel.
+   channel, or use **Create scribe channel**. Verify afterward: React ✅ to Cuckoo's request in the scribe channel.
 4. **People:** **Edit DMs and players**. Give each player a character with **Set character
    for…** → **Edit**, or let players use **My character** on the campaign screen.
 5. **Schedule:** pick the time zone, then **Add slot**: days (`fri`), start (`8pm`), end (`midnight`).
@@ -101,7 +103,8 @@ and session times.
 - `/cuckoo status`: what's recording, the transcriber and the next sessions; DMs and admins
   also see learning progress.
 - **Fixing lines:** react ❌ to delete a line, or 📝 to edit it: Cuckoo sends you the line privately,
-  and your reply there (within 10 minutes; `cancel` to leave it) replaces its text. Players can fix
+  and your reply there (within 10 minutes; `cancel` to leave it) replaces its text; then the line's
+  📝 reactions are cleared (needs Manage Messages). Players can fix
   their own lines, the campaign's DMs and admins any line. Cuckoo's learning drops deleted lines and
   uses edited text. Players need `[learning] enabled` for this (it's how Cuckoo knows whose line it
   is) and DMs from server members allowed.
