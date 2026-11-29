@@ -14,6 +14,9 @@ import { SettingsDb } from './db.js';
 import { canManage, inviteUrl, isAdmin } from './permissions.js';
 import { discordTime, nextOccurrence } from './schedule.js';
 import { Panel } from './panel.js';
+import { dmLabel } from './names.js';
+import { LineNamer, NAME_EMOJI, nameCommand } from './linenames.js';
+import { DELETE_EMOJI, EDIT_EMOJI, LineActions } from './lineactions.js';
 import { log } from './log.js';
 
 // Exit codes: 0 = fatal configuration problem, don't restart (docker-compose
@@ -62,7 +65,13 @@ const FATAL_CLOSE_CODES = {
 const INTENTS_HINT = 'Discord refused the gateway intents the bot asked for. Update Cuckoo, or report this as a bug.';
 
 client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates, GatewayIntentBits.GuildMessageReactions],
+  // DirectMessages: the replies to 📝 (a DM's text needs no Message Content intent).
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildVoiceStates,
+    GatewayIntentBits.GuildMessageReactions,
+    GatewayIntentBits.DirectMessages,
+  ],
   // Partials let reactions on messages from before a restart still arrive.
   partials: [Partials.Message, Partials.Channel, Partials.Reaction, Partials.User],
   // Warn after every 500 refused requests in Discord's 10-minute window (it
@@ -94,11 +103,12 @@ function campaignMessage(c) {
   return {
     type: 'campaign',
     campaign_id: c.id,
-    dm: c.dmUserId,
+    dms: c.dms,
     players: c.players.map((p) => p.userId),
     characters: Object.fromEntries(c.players.filter((p) => p.character).map((p) => [p.userId, p.character])),
     personas,
     npcs: c.npcs,
+    vocabulary: c.vocabulary,
     prompt: c.prompt,
     retired,
     added_at: Object.fromEntries(c.players.map((p) => [p.userId, p.addedAt])),
@@ -144,23 +154,37 @@ function characterBack(campaignId, userId, name) {
 
 scheduler = new Scheduler({ client, db, config, transcriber, onCharacterBack: characterBack });
 const panel = new Panel({ client, db, config, transcriber, scheduler, syncCampaign });
+const lineNamer = new LineNamer({ client, db, transcriber, displayName: (guild, id) => panel.displayName(guild, id) });
+const lineActions = new LineActions({ client, db, transcriber, syncCampaign });
 
 // ---------------------------------------------------------------------------
-// Reactions: 🎭/💬 teach in/out of character; ✅ confirms a scribe channel.
+// Reactions: 🎭/💬 teach in/out of character; 🏷️ names a line's voice; ❌
+// deletes and 📝 edits a line; ✅ confirms a scribe channel.
 
 const REACTION_LABELS = { '🎭': 'ic', '💬': 'ooc' };
+const plain = (emoji) => emoji?.replace(/\uFE0F/g, ''); // 🏷️ comes with or without its variation selector
 
 client.on(Events.MessageReactionAdd, async (reaction, user) => {
   try {
     if (user.bot) return;
     const emoji = reaction.emoji.name;
-    if (emoji !== '✅' && !REACTION_LABELS[emoji]) return;
+    const naming = plain(emoji) === plain(NAME_EMOJI);
+    const action = [DELETE_EMOJI, EDIT_EMOJI].find((e) => plain(e) === plain(emoji));
+    if (emoji !== '✅' && !naming && !action && !REACTION_LABELS[emoji]) return;
     if (reaction.partial) await reaction.fetch();
     const message = reaction.message.partial ? await reaction.message.fetch() : reaction.message;
     if (message.author?.id !== client.user.id) return;
 
     if (emoji === '✅') {
       await panel.confirmScribe(message, user);
+      return;
+    }
+    if (naming) {
+      await lineNamer.fromReaction(message, user);
+      return;
+    }
+    if (action) {
+      await lineActions.fromReaction(action, message, user);
       return;
     }
     // A transcript line: in a thread of some campaign's scribe channel.
@@ -179,6 +203,16 @@ client.on(Events.MessageReactionAdd, async (reaction, user) => {
   }
 });
 
+// Private messages: the replies to 📝.
+client.on(Events.MessageCreate, async (message) => {
+  if (message.guildId || message.author.bot) return;
+  try {
+    await lineActions.onDirectMessage(message);
+  } catch (err) {
+    log.warn('could not handle a private message:', err.message);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Commands, registered per server.
 
@@ -192,8 +226,8 @@ const command = new SlashCommandBuilder()
 
 async function registerCommands(guild) {
   try {
-    await guild.commands.set([command.toJSON()]);
-    log.info(`registered /cuckoo in ${guild.name}`);
+    await guild.commands.set([command.toJSON(), nameCommand.toJSON()]);
+    log.info(`registered /cuckoo and "Name this voice" in ${guild.name}`);
   } catch (err) {
     log.error(`can't register /cuckoo in ${guild.name}: ${err.message}. Re-invite: ${inviteUrl(client.application.id)}`);
   }
@@ -240,6 +274,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (sub === 'stop') return await stopCommand(interaction);
       if (sub === 'status') return await statusCommand(interaction);
     }
+    if (interaction.isMessageContextMenuCommand() && interaction.commandName === nameCommand.name) {
+      return await lineNamer.fromCommand(interaction);
+    }
+    if ((interaction.isMessageComponent() || interaction.isModalSubmit()) && interaction.customId.startsWith('cl:')) {
+      return await lineNamer.handle(interaction);
+    }
     if (interaction.isStringSelectMenu() && interaction.customId === 'ck:start') {
       const c = db.campaign(Number(interaction.values[0]));
       return await doStart(interaction, c);
@@ -262,7 +302,7 @@ async function startCommand(interaction) {
   if (!here.length) {
     const list = startable.length
       ? startable.map((c) => `- **${c.name}**: ${c.voiceChannelId ? `<#${c.voiceChannelId}>` : 'no voice channel yet'}`).join('\n')
-      : 'There are none you can start: the DM and admins start campaigns.';
+      : 'There are none you can start: DMs and admins start campaigns.';
     return interaction.reply(ephemeral(`Join the campaign's voice channel first.\n${list}`.slice(0, 1990)));
   }
   if (here.length === 1) return doStart(interaction, here[0]);
@@ -295,7 +335,7 @@ async function stopCommand(interaction) {
   const c = db.campaign(s.campaignId);
   // Anyone in that voice channel may stop it (a privacy escape); so may its DM and admins.
   const allowed = member.voice.channelId === s.voiceChannel.id || (c && canManage(member, c, db)) || isAdmin(member, db);
-  if (!allowed) return interaction.reply(ephemeral(`Only people in <#${s.voiceChannel.id}>, its DM or an admin can stop it.`));
+  if (!allowed) return interaction.reply(ephemeral(`Only people in <#${s.voiceChannel.id}>, its DMs or an admin can stop it.`));
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
   await scheduler.stopCommand(interaction.guildId, member.displayName);
   await interaction.editReply(
@@ -324,7 +364,7 @@ async function statusCommand(interaction) {
     lines.unshift('Not recording on this server.');
     campaigns = db
       .campaigns(interaction.guildId)
-      .filter((c) => c.dmUserId === member.id || c.players.some((p) => p.userId === member.id) || isAdmin(member, db));
+      .filter((c) => c.dms.includes(member.id) || c.players.some((p) => p.userId === member.id) || isAdmin(member, db));
   }
   for (const c of campaigns) {
     const next = nextOccurrence(c.slots, now);
@@ -334,7 +374,7 @@ async function statusCommand(interaction) {
       const learn = await transcriber.request({ type: 'status', campaign_id: c.id });
       lines.push(`In/out of character: ${learn.intent}`);
       for (const [userId, status] of Object.entries(learn.voices ?? {})) {
-        const label = c.dmUserId === userId ? 'DM' : (c.players.find((p) => p.userId === userId)?.character ?? (await panel.displayName(interaction.guild, userId)));
+        const label = c.dms.includes(userId) ? dmLabel(c, await panel.displayName(interaction.guild, userId)) : (c.players.find((p) => p.userId === userId)?.character ?? (await panel.displayName(interaction.guild, userId)));
         lines.push(`Voice, ${label}: ${status}`);
       }
     } catch (err) {

@@ -112,11 +112,11 @@ export class ScribeSession {
         this.stop(reason);
       },
       onSent: (messageId, utteranceIds) => {
-        // Only single-line messages are linked, so a reaction always means one line.
-        if (utteranceIds.length !== 1) return;
-        this.transcriber
-          .request({ type: 'link', utterance_id: utteranceIds[0], message_id: messageId })
-          .catch(() => {});
+        // Every line is linked to its message, packed ones too: ❌/📝 work per
+        // line there, while 🎭/💬 and 🏷️ refuse a message with several lines.
+        for (const id of utteranceIds) {
+          this.transcriber.request({ type: 'link', utterance_id: id, message_id: messageId }).catch(() => {});
+        }
       },
     });
 

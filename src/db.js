@@ -6,15 +6,30 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { checkSlot } from './schedule.js';
+import { aliases } from './names.js';
+import { log } from './log.js';
 
 export const LIMITS = {
   campaignName: 40,
-  name: 32, // characters, personas, NPCs
+  name: 32, // characters, and each alias of a persona or NPC
+  entry: 100, // a persona or NPC with its aliases: "Percival/Percy"
   prompt: 300,
   personasPerPlayer: 10,
   npcs: 100,
+  vocabulary: 200, // names learned from 📝 corrections, per campaign
   perDropdown: 25, // campaigns per server, slots per campaign, players per campaign
 };
+
+const SCHEMA_VERSION = 1;
+
+function personasTable(name, ifNotExists = '') {
+  return `CREATE TABLE ${ifNotExists} ${name} (
+  id          INTEGER PRIMARY KEY,
+  campaign_id INTEGER NOT NULL REFERENCES campaigns (id) ON DELETE CASCADE,
+  owner_id    TEXT,             -- NULL: an NPC
+  name        TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND ${LIMITS.entry}) -- aliases joined by "/"
+);`;
+}
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS admins (
@@ -37,7 +52,6 @@ CREATE TABLE IF NOT EXISTS campaigns (
   pending_message_id TEXT,
   pending_by         TEXT,
   pending_at         INTEGER,
-  dm_user_id         TEXT,
   min_people         INTEGER NOT NULL CHECK (min_people >= 1),
   prompt             TEXT NOT NULL DEFAULT '' CHECK (length(prompt) <= ${LIMITS.prompt}),
   created_at         INTEGER NOT NULL
@@ -52,6 +66,11 @@ CREATE TABLE IF NOT EXISTS slots (
   duration_min INTEGER NOT NULL CHECK (duration_min BETWEEN 30 AND 1440),
   tz           TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS dms (
+  campaign_id INTEGER NOT NULL REFERENCES campaigns (id) ON DELETE CASCADE,
+  user_id     TEXT NOT NULL,
+  PRIMARY KEY (campaign_id, user_id)
+);
 CREATE TABLE IF NOT EXISTS players (
   campaign_id INTEGER NOT NULL REFERENCES campaigns (id) ON DELETE CASCADE,
   user_id     TEXT NOT NULL,
@@ -59,12 +78,7 @@ CREATE TABLE IF NOT EXISTS players (
   added_at    INTEGER NOT NULL,   -- a returning character is only recognised from lines after this
   PRIMARY KEY (campaign_id, user_id)
 );
-CREATE TABLE IF NOT EXISTS personas (
-  id          INTEGER PRIMARY KEY,
-  campaign_id INTEGER NOT NULL REFERENCES campaigns (id) ON DELETE CASCADE,
-  owner_id    TEXT,             -- NULL: an NPC
-  name        TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND ${LIMITS.name})
-);
+${personasTable('personas', 'IF NOT EXISTS')}
 CREATE UNIQUE INDEX IF NOT EXISTS personas_name ON personas (campaign_id, name COLLATE NOCASE);
 -- Names of a player who was removed from the campaign. They aren't given back
 -- when the player is re-added; they come back when the player sets the old
@@ -76,6 +90,15 @@ CREATE TABLE IF NOT EXISTS retired_names (
   name        TEXT NOT NULL,
   retired_at  INTEGER NOT NULL,
   PRIMARY KEY (campaign_id, user_id, kind, name)
+);
+-- Names learned from 📝 corrections of transcript lines: added to Whisper's
+-- prompt like characters, without anyone keeping a list.
+CREATE TABLE IF NOT EXISTS vocabulary (
+  campaign_id INTEGER NOT NULL REFERENCES campaigns (id) ON DELETE CASCADE,
+  word        TEXT NOT NULL COLLATE NOCASE,
+  count       INTEGER NOT NULL DEFAULT 1,  -- how often it was corrected to
+  last_at     INTEGER NOT NULL,
+  PRIMARY KEY (campaign_id, word)
 );
 CREATE TABLE IF NOT EXISTS occurrence_threads (
   campaign_id          INTEGER NOT NULL REFERENCES campaigns (id) ON DELETE CASCADE,
@@ -102,14 +125,62 @@ export function cleanName(raw, what = 'Name', max = LIMITS.name) {
 
 const lower = (s) => s.toLocaleLowerCase('en-US');
 
+/**
+ * A persona or NPC with optional aliases, "Percival / Percy" -> "Percival/Percy":
+ * each alias trimmed and length-checked, repeats dropped.
+ */
+export function cleanEntry(raw, what = 'Name') {
+  const out = [];
+  for (const part of String(raw ?? '').split('/')) {
+    if (!part.trim()) continue;
+    const n = cleanName(part, what);
+    if (!out.some((x) => lower(x) === lower(n))) out.push(n);
+  }
+  if (!out.length) fail(`${what} can't be empty.`);
+  const entry = out.join('/');
+  if (entry.length > LIMITS.entry) fail(`${what} "${out[0]}…" with its aliases is longer than ${LIMITS.entry} characters.`);
+  return entry;
+}
+
 export class SettingsDb {
   constructor(file = path.join(process.env.CUCKOO_DATA_DIR || path.resolve('data'), 'settings.db')) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     this.file = file;
     this.db = new DatabaseSync(file);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+    const existing = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'campaigns'").get();
     this.db.exec(SCHEMA);
     this.statements = new Map();
+    if (existing) this.#migrate();
+    this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  }
+
+  /** Brings a settings.db from an earlier 1.0 build up to date. */
+  #migrate() {
+    const version = this.db.prepare('PRAGMA user_version').get().user_version;
+    if (version >= 1) return;
+    const columns = this.db.prepare('PRAGMA table_info(campaigns)').all().map((c) => c.name);
+    this.transaction(() => {
+      // One DM per campaign -> any number, in their own table.
+      if (columns.includes('dm_user_id')) {
+        this.db.exec(`INSERT OR IGNORE INTO dms (campaign_id, user_id)
+                        SELECT id, dm_user_id FROM campaigns WHERE dm_user_id IS NOT NULL;
+                      ALTER TABLE campaigns DROP COLUMN dm_user_id;`);
+      }
+      // Longer persona and NPC names, for aliases.
+      this.db.exec(`${personasTable('personas_new')}
+                    INSERT INTO personas_new (id, campaign_id, owner_id, name) SELECT id, campaign_id, owner_id, name FROM personas;
+                    DROP TABLE personas;
+                    ALTER TABLE personas_new RENAME TO personas;
+                    CREATE UNIQUE INDEX personas_name ON personas (campaign_id, name COLLATE NOCASE);`);
+    });
+    // "/" now separates aliases: names typed with one before are read that way from now on.
+    const slashed = this.db
+      .prepare("SELECT c.name AS campaign, p.name FROM personas p JOIN campaigns c ON c.id = p.campaign_id WHERE p.name LIKE '%/%'")
+      .all();
+    for (const r of slashed) {
+      log.warn(`settings: "${r.name}" in campaign "${r.campaign}" now counts as the names ${aliases(r.name).map((a) => `"${a}"`).join(', ')}; rename it in /cuckoo setup if that's wrong`);
+    }
   }
 
   close() {
@@ -194,6 +265,8 @@ export class SettingsDb {
 
   #load(r) {
     const slots = this.#q('SELECT * FROM slots WHERE campaign_id = ? ORDER BY weekday, start_min, id').all(r.id);
+    const dms = this.#q('SELECT user_id FROM dms WHERE campaign_id = ? ORDER BY rowid').all(r.id);
+    const vocabulary = this.#q('SELECT word FROM vocabulary WHERE campaign_id = ? ORDER BY count DESC, last_at DESC').all(r.id);
     const players = this.#q('SELECT user_id, character, added_at FROM players WHERE campaign_id = ? ORDER BY rowid').all(
       r.id,
     );
@@ -210,7 +283,7 @@ export class SettingsDb {
       pending: r.pending_channel_id
         ? { channelId: r.pending_channel_id, messageId: r.pending_message_id, by: r.pending_by, at: r.pending_at }
         : null,
-      dmUserId: r.dm_user_id,
+      dms: dms.map((d) => d.user_id),
       minPeople: r.min_people,
       prompt: r.prompt,
       createdAt: r.created_at,
@@ -227,6 +300,7 @@ export class SettingsDb {
         .filter((p) => p.owner_id !== null)
         .map((p) => ({ id: p.id, ownerId: p.owner_id, name: p.name })),
       retired: retired.map((x) => ({ userId: x.user_id, kind: x.kind, name: x.name })),
+      vocabulary: vocabulary.map((v) => v.word),
     };
   }
 
@@ -307,27 +381,24 @@ export class SettingsDb {
   // -------------------------------------------------------------------------
   // People
 
-  /** Sets the DM (or null). The DM can't also be a player. */
-  setDm(id, userId) {
-    if (userId && this.#q('SELECT 1 FROM players WHERE campaign_id = ? AND user_id = ?').get(id, userId)) {
-      fail('That person is a player in this campaign. Remove them as a player first.');
-    }
-    this.#q('UPDATE campaigns SET dm_user_id = ? WHERE id = ?').run(userId, id);
-  }
-
   /**
-   * Replaces the player list. Players who stay keep their character and
-   * personas. A dropped player's character and personas are retired, not
-   * deleted, and aren't given back when they're re-added (see restore below).
-   * Their learned voices stay with the worker either way.
+   * Replaces the DMs and players. Nobody can be both. Players who stay keep
+   * their character and personas. A dropped player's character and personas
+   * are retired, not deleted, and aren't given back when they're re-added
+   * (see restore below). Their learned voices stay with the worker either way.
    */
-  setPlayers(id, userIds, now = Date.now()) {
+  setPeople(id, { dms, players }, now = Date.now()) {
     const c = this.campaign(id) ?? fail('That campaign no longer exists.');
-    const want = [...new Set(userIds)];
+    const wantDms = [...new Set(dms)];
+    const want = [...new Set(players)];
+    if (wantDms.length > LIMITS.perDropdown) fail(`A campaign can have at most ${LIMITS.perDropdown} DMs.`);
     if (want.length > LIMITS.perDropdown) fail(`A campaign can have at most ${LIMITS.perDropdown} players.`);
-    if (c.dmUserId && want.includes(c.dmUserId)) fail('The DM can\'t also be a player.');
+    const both = wantDms.find((u) => want.includes(u));
+    if (both) fail(`<@${both}> can't be both a DM and a player.`);
     const keep = new Set(want);
     this.transaction(() => {
+      this.#q('DELETE FROM dms WHERE campaign_id = ?').run(id);
+      for (const uid of wantDms) this.#q('INSERT INTO dms (campaign_id, user_id) VALUES (?, ?)').run(id, uid);
       for (const p of c.players) {
         if (keep.has(p.userId)) continue;
         const retire = this.#q(
@@ -344,17 +415,31 @@ export class SettingsDb {
     });
   }
 
-  /** Every name in the campaign except those owned by `exceptOwner` ('npc' for the NPC list). */
+  /**
+   * Every name in the campaign, aliases included, except the personas of
+   * `owner` (null: the NPCs) and the character of `character`.
+   */
   #namesExcept(c, { owner = undefined, character = undefined } = {}) {
     const taken = new Map(); // lower-case name -> what it is
     for (const p of c.players) {
       if (p.character && p.userId !== character) taken.set(lower(p.character), `a character`);
     }
     for (const p of c.personas) {
-      if (p.ownerId !== owner) taken.set(lower(p.name), 'a persona');
+      if (p.ownerId !== owner) for (const a of aliases(p.name)) taken.set(lower(a), 'a persona');
     }
-    if (owner !== null) for (const n of c.npcs) taken.set(lower(n), 'an NPC');
+    if (owner !== null) for (const n of c.npcs) for (const a of aliases(n)) taken.set(lower(a), 'an NPC');
     return taken;
+  }
+
+  /** Fails if any alias of `entries` is taken (`own`: this player's character). */
+  #checkFree(entries, taken, own = null) {
+    for (const entry of entries) {
+      for (const a of aliases(entry)) {
+        if (own && lower(a) === lower(own)) fail(`"${a}" is already this player's character.`);
+        const what = taken.get(lower(a));
+        if (what) fail(`"${a}" is already ${what} in this campaign.`);
+      }
+    }
   }
 
   /** Sets (or with null/'' clears) a player's character name. */
@@ -397,14 +482,19 @@ export class SettingsDb {
    */
   #restore(c, userId, character) {
     const taken = this.#namesExcept(c, { owner: userId, character: userId });
-    const mine = new Set(c.personas.filter((p) => p.ownerId === userId).map((p) => lower(p.name)));
+    const current = c.personas.filter((p) => p.ownerId === userId);
+    const mine = new Set(current.flatMap((p) => aliases(p.name).map(lower)));
     const personas = [];
     const skipped = [];
     for (const x of c.retired) {
-      if (x.userId !== userId || x.kind !== 'persona' || mine.has(lower(x.name))) continue;
-      if (taken.has(lower(x.name)) || lower(x.name) === lower(character)) skipped.push(x.name);
-      else if (mine.size + personas.length < LIMITS.personasPerPlayer) personas.push(x.name);
-      else skipped.push(x.name);
+      if (x.userId !== userId || x.kind !== 'persona') continue;
+      const names = aliases(x.name).map(lower);
+      if (names.some((n) => mine.has(n))) continue;
+      if (names.some((n) => taken.has(n) || n === lower(character))) skipped.push(x.name);
+      else if (current.length + personas.length < LIMITS.personasPerPlayer) {
+        personas.push(x.name);
+        for (const n of names) mine.add(n);
+      } else skipped.push(x.name);
     }
     this.transaction(() => {
       this.#q('UPDATE players SET character = ? WHERE campaign_id = ? AND user_id = ?').run(character, c.id, userId);
@@ -425,12 +515,7 @@ export class SettingsDb {
     const clean = this.#cleanList(names, 'Persona');
     if (clean.length > LIMITS.personasPerPlayer) fail(`A player can have at most ${LIMITS.personasPerPlayer} personas.`);
     const own = c.players.find((p) => p.userId === ownerId)?.character;
-    const taken = this.#namesExcept(c, { owner: ownerId });
-    for (const n of clean) {
-      if (own && lower(n) === lower(own)) fail(`"${n}" is already this player's character.`);
-      const what = taken.get(lower(n));
-      if (what) fail(`"${n}" is already ${what} in this campaign.`);
-    }
+    this.#checkFree(clean, this.#namesExcept(c, { owner: ownerId }), own);
     this.#replaceNames(id, ownerId, clean);
   }
 
@@ -438,7 +523,7 @@ export class SettingsDb {
   addPersona(id, ownerId, name) {
     const c = this.campaign(id) ?? fail('That campaign no longer exists.');
     const mine = c.personas.filter((p) => p.ownerId === ownerId).map((p) => p.name);
-    if (mine.some((n) => lower(n) === lower(name))) return false;
+    if (mine.some((n) => aliases(n).some((a) => lower(a) === lower(name)))) return false;
     this.setPersonas(id, ownerId, [...mine, name]);
     return true;
   }
@@ -448,23 +533,23 @@ export class SettingsDb {
     const c = this.campaign(id) ?? fail('That campaign no longer exists.');
     const clean = this.#cleanList(names, 'NPC name');
     if (clean.length > LIMITS.npcs) fail(`A campaign can have at most ${LIMITS.npcs} NPC names.`);
-    const taken = this.#namesExcept(c, { owner: null });
-    for (const n of clean) {
-      const what = taken.get(lower(n));
-      if (what) fail(`"${n}" is already ${what} in this campaign.`);
-    }
+    this.#checkFree(clean, this.#namesExcept(c, { owner: null }));
     this.#replaceNames(id, null, clean);
   }
 
   #cleanList(names, what) {
     const out = [];
-    const seen = new Set();
+    const seen = new Map(); // lower-case alias -> its entry
     for (const raw of names) {
       if (!String(raw ?? '').trim()) continue;
-      const n = cleanName(raw, what);
-      if (seen.has(lower(n))) continue; // a repeat in the same list
-      seen.add(lower(n));
-      out.push(n);
+      const entry = cleanEntry(raw, what);
+      if (out.some((x) => lower(x) === lower(entry))) continue; // a repeat in the same list
+      for (const a of aliases(entry)) {
+        const other = seen.get(lower(a));
+        if (other) fail(`"${a}" is in both "${other}" and "${entry}".`);
+        seen.set(lower(a), entry);
+      }
+      out.push(entry);
     }
     return out;
   }
@@ -477,6 +562,34 @@ export class SettingsDb {
         this.#q('INSERT INTO personas (campaign_id, owner_id, name) VALUES (?, ?, ?)').run(id, ownerId, n);
       }
     });
+  }
+
+  /**
+   * Remembers names a 📝 correction taught (see names.correctedNames), except
+   * any the campaign already has as a character, persona or NPC. Keeps the
+   * most corrected (then most recent) LIMITS.vocabulary. Returns how many it
+   * added or counted again.
+   */
+  learnWords(id, words, now = Date.now()) {
+    const c = this.campaign(id);
+    if (!c || !words.length) return 0;
+    const taken = this.#namesExcept(c);
+    const fresh = words.filter((w) => !taken.has(lower(w)) && w.length <= LIMITS.name);
+    if (!fresh.length) return 0;
+    this.transaction(() => {
+      for (const w of fresh) {
+        // A later spelling wins ("Vallacki" corrected to "Vallaki" is another row; "vallaki" to "Vallaki" the same).
+        this.#q(
+          `INSERT INTO vocabulary (campaign_id, word, count, last_at) VALUES (?, ?, 1, ?)
+           ON CONFLICT (campaign_id, word) DO UPDATE SET word = excluded.word, count = count + 1, last_at = excluded.last_at`,
+        ).run(id, w, now);
+      }
+      this.#q(
+        `DELETE FROM vocabulary WHERE campaign_id = ? AND word NOT IN (
+           SELECT word FROM vocabulary WHERE campaign_id = ? ORDER BY count DESC, last_at DESC LIMIT ?)`,
+      ).run(id, id, LIMITS.vocabulary);
+    });
+    return fresh.length;
   }
 
   // -------------------------------------------------------------------------

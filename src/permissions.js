@@ -12,7 +12,7 @@ export function isAdmin(member, db) {
 /** The caller's role in one campaign: 'admin', 'dm', 'player' or 'viewer'. */
 export function roleIn(member, campaign, db) {
   if (isAdmin(member, db)) return 'admin';
-  if (campaign.dmUserId === member.id) return 'dm';
+  if (campaign.dms.includes(member.id)) return 'dm';
   if (campaign.players.some((p) => p.userId === member.id)) return 'player';
   return 'viewer';
 }

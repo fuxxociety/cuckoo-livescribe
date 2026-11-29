@@ -54,16 +54,16 @@ With the bot running:
    `https://discord.com/oauth2/authorize?client_id=YOUR_APP_ID&scope=bot+applications.commands&permissions=309238762576`)
    and pick the server. Needs Manage Server there. Servers invited with an older link need Manage
    Channels and Add Reactions added to the bot's role.
-2. **Create the campaign:** `/cuckoo setup` → **New campaign**: a name, and how many of its DM and
+2. **Create the campaign:** `/cuckoo setup` → **New campaign**: a name, and how many of its DMs and
    players must be in voice before Cuckoo joins.
 3. **Channels** (in the campaign's **Change…** menu): pick the voice channel, then the scribe
    channel, or use **Create scribe channel**. React ✅ to Cuckoo's request in the scribe channel.
-4. **People:** pick the DM and the players. Give each player a character with **Set character
+4. **People:** **Edit DMs and players**. Give each player a character with **Set character
    for…** → **Edit**, or let players use **My character** on the campaign screen.
-5. **Schedule:** **Add slot**: days (`fri`), start (`8pm`), end (`midnight`), time zone.
+5. **Schedule:** pick the time zone, then **Add slot**: days (`fri`), start (`8pm`), end (`midnight`).
 
 Done: from 5 minutes before each slot, Cuckoo joins once enough of the campaign's people are in its
-voice channel, and posts lines as `DM` and the characters' names. To test without waiting, join
+voice channel, and posts lines as `DM` (`<name>-DM` with several DMs) and the characters' names. To test without waiting, join
 the voice channel and run `/cuckoo start`.
 
 ## Using it
@@ -74,13 +74,13 @@ and session times.
 | Who | Can change |
 |---|---|
 | Admins: Manage Server, or appointed in the panel | everything, including creating and deleting campaigns |
-| The campaign's DM | everything in that campaign, including NPC names. Making someone else DM gives this up |
+| The campaign's DMs | everything in that campaign, including NPC names |
 | Players | their own character, personas (companions, pets, items) and voice names |
 
 - **Scribe channel:** one per campaign. Only the ✅ of whoever picked it counts, within 24 hours;
   until then nothing else is posted there.
 - **Session times** are weekly slots, entered in any time zone.
-  From 5 minutes before a slot, once the campaign's minimum number of its DM and players are in
+  From 5 minutes before a slot, once the campaign's minimum number of its DMs and players are in
   its voice channel, Cuckoo joins. Each slot gets one `Session YYYY-MM-DD` thread, dated by the
   slot's start; rejoining during the slot continues it. Cuckoo leaves `[activation] leave_after_sec`
   (60 s) after the channel empties. Past the slot's end it keeps going until the channel empties or
@@ -88,16 +88,23 @@ and session times.
 - **Slots can't overlap** another campaign's anywhere on the instance (with `max_sessions = 1`),
   and never overlap on the same server. They may touch: one ending at 8 PM, the next starting at
   8 PM. A refused slot names the campaign, server and time it clashes with.
-- **Guests:** anyone in voice who isn't the campaign's DM, one of its players or an appointed admin
+- **Personas and NPCs** can have several names, `Percival/Percy`: any of them is recognized, and
+  transcripts use the longest.
+- **Guests:** anyone in voice who isn't one of the campaign's DMs or players, or an appointed admin
   is transcribed under their Discord name. Nothing about them is stored. Bot accounts are never
   transcribed.
-- `/cuckoo start` (the DM and admins): starts the campaign whose voice channel you're in. Outside
+- `/cuckoo start` (DMs and admins): starts the campaign whose voice channel you're in. Outside
   the campaign's slots it doesn't count toward `max_sessions` or stop for other servers' bookings;
   a slot on its own server takes over.
-- `/cuckoo stop` (anyone in that voice channel, its DM or an admin): leaves. Auto-join stays paused until the slot ends
+- `/cuckoo stop` (anyone in that voice channel, its DMs or an admin): leaves. Auto-join stays paused until the slot ends
   or the channel empties.
-- `/cuckoo status`: what's recording, the transcriber and the next sessions; the DM and admins
+- `/cuckoo status`: what's recording, the transcriber and the next sessions; DMs and admins
   also see learning progress.
+- **Fixing lines:** react ❌ to delete a line, or 📝 to edit it: Cuckoo sends you the line privately,
+  and your reply there (within 10 minutes; `cancel` to leave it) replaces its text. Players can fix
+  their own lines, the campaign's DMs and admins any line. Cuckoo's learning drops deleted lines and
+  uses edited text. Players need `[learning] enabled` for this (it's how Cuckoo knows whose line it
+  is) and DMs from server members allowed.
 - **A removed player's** character and personas are kept aside. If they're re-added, they show
   under their Discord name until the old character is set again or the table keeps calling them by
   it, which Cuckoo notes in the thread.
@@ -122,7 +129,12 @@ Learned per campaign, except each person's natural voice, which is shared across
 - **Put-on voices:** a voice that recurs is marked 🗣️. It gets a character's name once the table
   keeps saying that name just before the voice speaks ("Borin, what do you know?"), in 3+ sessions:
   `🗣️ *(DM)* **Borin:** Welcome, travellers.` Characters, personas, NPCs and the campaign prompt
-  always count as names. A name set by hand (panel → Voices) is never replaced.
+  always count as names.
+- **Naming a voice yourself:** on one of its lines, react 🏷️ or use the line's **Apps → Name this
+  voice** (right-click; long-press on mobile), and pick a name: the speaker's character or personas,
+  or an NPC for a DM's line. The speaker, the campaign's DMs and admins can. The name goes to every
+  line in that voice once Cuckoo has learned it, and a learned name never replaces it; the newest
+  pick wins. A line posted together with others during a burst can't be named.
 - **Spoken triggers** tag a line at once: "out of character", "above table", "OOC", "table talk",
   a line starting "DM, …", "in character", "back in character", "my character says". The lists
   are under `[learning]`.
@@ -153,6 +165,8 @@ Learned per campaign, except each person's natural voice, which is shared across
 - `[audio] max_utterance_sec`: longer speech is cut at the quietest point.
 - `[activation] timezone`: shows session times and dates the threads.
 - `[learning] enabled`: `off` turns voice fingerprinting and learning off.
+- Names you correct with 📝 (capitalized words the correction adds) go into Whisper's prompt for
+  that campaign on their own, after the names set in the panel.
 - Place names Whisper misspells go in the campaign's prompt (panel → General); characters,
   personas and NPCs are added on their own.
 
@@ -184,6 +198,7 @@ Learned per campaign, except each person's natural voice, which is shared across
 ## Planned Features (Wishlist)
 
 - Post-session LLM recap (NPCs, locations, loot) to a recap channel
+- Give players ability to 'opt-out' - resulting in a generic "<playername> spoke" instead of transcribed text.
 
 ## License
 

@@ -13,7 +13,8 @@ Reply:  {"type": "result", "id": ..., "text": ..., "seconds": ..., [learning fie
         {"type": "error", "id": ..., "message": ...}
 Control requests have a "type" and no audio (see handle_control): campaign,
 drop_campaign, session_start, session_end, retrain, link, label, status,
-voices, rename_voice. Each gets {"type": "ack", "id": ..., ...}.
+voices, rename_voice, line, name_line, message_lines, delete_lines, edit_line.
+Each gets {"type": "ack", "id": ..., ...}.
 On startup, once the model is loaded: {"type": "ready", "model": ..., ...}
 
 Run with --selftest to load the model, transcribe a second of silence, and exit.
@@ -314,7 +315,7 @@ def load_learner():
 
 CONTROL_TYPES = (
     "campaign", "drop_campaign", "session_start", "session_end", "retrain", "link", "label", "status", "voices",
-    "rename_voice",
+    "rename_voice", "line", "name_line", "message_lines", "delete_lines", "edit_line",
 )
 
 
@@ -351,6 +352,18 @@ def handle_control(learner, header: dict) -> dict:
         return learner.status(int(header["campaign_id"]))
     if kind == "voices":
         return {"voices": learner.voices_of(int(header["campaign_id"]), str(header["user_id"]))}
+    if kind == "line":
+        return learner.line_info(str(header["message_id"]))
+    if kind == "name_line":
+        return learner.name_line(str(header["message_id"]), int(header["campaign_id"]), str(header["name"]))
+    if kind == "message_lines":
+        return {"lines": learner.message_lines(str(header["message_id"]))}
+    if kind == "delete_lines":
+        return {"deleted": learner.delete_lines(list(header["utterance_ids"]), int(header["campaign_id"]))}
+    if kind == "edit_line":
+        return {
+            "updated": learner.edit_line(int(header["utterance_id"]), int(header["campaign_id"]), str(header["text"]))
+        }
     # rename_voice
     return {
         "updated": learner.rename_voice(

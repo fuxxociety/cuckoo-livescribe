@@ -43,7 +43,7 @@ import {
   WEEKDAY_NAMES,
   zoneChoices,
 } from './schedule.js';
-import { promptNames, scribeChannelName } from './names.js';
+import { aliases, promptNames, scribeChannelName } from './names.js';
 import { log } from './log.js';
 
 const COLOR = 0x5b7c99;
@@ -162,7 +162,7 @@ export class Panel {
   }
 
   #people(c) {
-    return [c.dmUserId, ...c.players.map((p) => p.userId)].filter(Boolean);
+    return [...c.dms, ...c.players.map((p) => p.userId)];
   }
 
   /** A worker request for the panel: refused at once while the worker is starting, and given up on after 30 s. */
@@ -185,6 +185,10 @@ export class Panel {
     return userId ? `${md(await this.displayName(guild, userId))} (<@${userId}>)` : '—';
   }
 
+  async #personList(guild, ids, max = 1024) {
+    return ids.length ? fitLines(await Promise.all(ids.map((id) => this.#person(guild, id))), max) : '—';
+  }
+
   // -------------------------------------------------------------------------
   // Screens
 
@@ -194,7 +198,7 @@ export class Panel {
     const admin = isAdmin(member, this.db);
     const campaigns = this.db.campaigns(guild.id);
     const now = Date.now();
-    await this.#prefetch(guild, campaigns.map((c) => c.dmUserId));
+    await this.#prefetch(guild, campaigns.flatMap((c) => c.dms));
     const embed = new EmbedBuilder().setColor(COLOR).setTitle(`Cuckoo on ${clip(guild.name, 200)}`);
     const lines = [];
     for (const c of campaigns.slice(0, 25)) {
@@ -202,7 +206,7 @@ export class Panel {
       lines.push(
         `**${md(c.name)}**: ${c.voiceChannelId ? `<#${c.voiceChannelId}>` : '⚠ no voice channel'} → ` +
           `${c.scribeChannelId ? `<#${c.scribeChannelId}>` : c.pending ? '⚠ waiting for ✅' : '⚠ no scribe channel'}; ` +
-          `DM ${c.dmUserId ? md(await this.displayName(guild, c.dmUserId)) : '—'}; ` +
+          `${c.dms.length > 1 ? 'DMs' : 'DM'} ${c.dms.length ? md((await Promise.all(c.dms.map((id) => this.displayName(guild, id)))).join(', ')) : '—'}; ` +
           `next ${next ? discordTime(next.start, 'f') : 'not scheduled'}`,
       );
     }
@@ -257,7 +261,7 @@ export class Panel {
       { name: 'Voice channel', value: c.voiceChannelId ? `<#${c.voiceChannelId}>` : '—', inline: true },
       { name: 'Scribe channel', value: c.scribeChannelId ? `<#${c.scribeChannelId}>` : '—', inline: true },
       { name: 'Min people', value: String(c.minPeople), inline: true },
-      { name: 'DM', value: await this.#person(guild, c.dmUserId), inline: false },
+      { name: c.dms.length > 1 ? `DMs (${c.dms.length})` : 'DM', value: await this.#personList(guild, c.dms, 400), inline: false },
     );
     const players = [];
     for (const p of c.players) {
@@ -306,7 +310,6 @@ export class Panel {
       buttons.push(
         button(`ck:mychar:${c.id}`, 'My character', ButtonStyle.Primary),
         button(`ck:mypersonas:${c.id}`, 'My personas'),
-        button(`ck:myvoices:${c.id}`, 'My voices'),
       );
     }
     buttons.push(back('ck:home'));
@@ -321,7 +324,7 @@ export class Panel {
     };
   }
 
-  async #section(interaction, c, section, note = '') {
+  async #section(interaction, c, section, note = '', { zone = null } = {}) {
     const guild = interaction.guild;
     const now = Date.now();
     const backRow = (...extra) => row(...extra, back(`ck:campaign:${c.id}`));
@@ -330,7 +333,7 @@ export class Panel {
       case 'general':
         return this.#screen(
           `${c.name}: general`,
-          `${note ? `${note}\n\n` : ''}**Name:** ${md(c.name)}\n**Min people:** ${c.minPeople} of its DM and players in voice before Cuckoo joins\n` +
+          `${note ? `${note}\n\n` : ''}**Name:** ${md(c.name)}\n**Min people:** ${c.minPeople} of its DMs and players in voice before Cuckoo joins\n` +
             `**Prompt:** ${md(c.prompt) || '—'}\n\n-# The prompt is extra vocabulary for Whisper, up to ${LIMITS.prompt} characters. Names come from characters, personas and NPCs on their own.`,
           [backRow(button(`ck:editgeneral:${c.id}`, 'Edit', ButtonStyle.Primary))],
         );
@@ -356,15 +359,11 @@ export class Panel {
         );
       }
       case 'people': {
-        const dm = new UserSelectMenuBuilder().setCustomId(`ck:dm:${c.id}`).setPlaceholder('DM').setMinValues(0).setMaxValues(1);
-        if (c.dmUserId) dm.setDefaultUsers(c.dmUserId);
-        const players = new UserSelectMenuBuilder()
-          .setCustomId(`ck:players:${c.id}`)
-          .setPlaceholder('Players')
-          .setMinValues(0)
-          .setMaxValues(LIMITS.perDropdown);
-        if (c.players.length) players.setDefaultUsers(c.players.map((p) => p.userId));
-        const components = [row(dm), row(players)];
+        const players = [];
+        for (const p of c.players) {
+          players.push(`${await this.#person(guild, p.userId)}: ${p.character ? `**${md(p.character)}**` : '*no character yet*'}`);
+        }
+        const components = [];
         if (c.players.length) {
           const opts = [];
           for (const p of c.players) {
@@ -375,16 +374,30 @@ export class Panel {
           }
           components.push(row(new StringSelectMenuBuilder().setCustomId(`ck:charfor:${c.id}`).setPlaceholder('Set character for…').addOptions(opts)));
         }
-        components.push(backRow());
+        components.push(backRow(button(`ck:peopleedit:${c.id}`, 'Edit DMs and players', ButtonStyle.Primary)));
         return this.#screen(
           `${c.name}: people`,
-          `${note ? `${note}\n\n` : ''}Pick the DM and the players. Everyone else in voice is a guest: transcribed under their Discord name, with nothing stored.\n` +
-            '-# A dropped player keeps what Cuckoo learned of their voice. Their character and personas are put aside and come back if they return as that character.',
+          `${note ? `${note}\n\n` : ''}**DM(s):**\n${await this.#personList(guild, c.dms)}\n` +
+            `**Players:**\n${players.length ? fitLines(players, 2500) : '—'}\n\n` +
+            'Everyone else in voice is a guest: transcribed under their Discord name, with nothing stored.\n' +
+            '-# Removing a player keeps their learned voice, and sets their character and personas aside until they return as that character.',
           components,
         );
       }
       case 'schedule': {
-        const components = [];
+        const choices = zoneChoices(this.config.timezone);
+        const picked = zone === OTHER_ZONE || choices.some((z) => z.tz === zone) ? zone : choices[0].tz;
+        const components = [
+          row(
+            new StringSelectMenuBuilder()
+              .setCustomId(`ck:slotzone:${c.id}`)
+              .setPlaceholder('Time zone of a new slot')
+              .addOptions([
+                ...choices.map((z) => ({ label: clip(z.label, 100), value: z.tz, default: z.tz === picked })),
+                { label: 'Other: type it in the form', value: OTHER_ZONE, default: picked === OTHER_ZONE },
+              ]),
+          ),
+        ];
         if (c.slots.length) {
           components.push(
             row(
@@ -395,11 +408,11 @@ export class Panel {
             ),
           );
         }
-        components.push(backRow(button(`ck:addslot:${c.id}`, 'Add slot', ButtonStyle.Primary, c.slots.length >= LIMITS.perDropdown)));
+        components.push(backRow(button(`ck:addslot:${c.id}:${picked}`, 'Add slot', ButtonStyle.Primary, c.slots.length >= LIMITS.perDropdown)));
         return this.#screen(
           `${c.name}: session times`,
           `${note ? `${note}\n\n` : ''}${c.slots.map((s) => `- ${describeSlot(s, this.config.timezone, now)}`).join('\n') || 'No slots yet.'}\n\n` +
-            `-# Cuckoo joins from 5 minutes before a slot once ${c.minPeople} of its people are in voice. Times show in ${this.config.timezone}.`,
+            `-# Pick the time zone, then **Add slot**. Cuckoo joins from 5 minutes before a slot once ${c.minPeople} of its people are in voice. Times show in ${this.config.timezone}.`,
           components,
         );
       }
@@ -418,7 +431,8 @@ export class Panel {
           `${c.name}: names`,
           `${note ? `${note}\n\n` : ''}**NPCs:** ${md(c.npcs.join(', ')) || '—'}\n` +
             (dropped.length ? `\n⚠ Too many names for Whisper's prompt; left out of it (still used for naming voices): ${md(dropped.join(', '))}\n` : '') +
-            '\n-# NPCs are named by the DM. Players name what they control (companions, pets, items) as their personas.',
+            '\n-# NPCs are named by the DMs. Players name what they control (companions, pets, items) as their personas. ' +
+              'Give one several names with "/": `Percival/Percy`. Any of them is recognized; transcripts use the longest.',
           components,
         );
       }
@@ -429,7 +443,7 @@ export class Panel {
           : [backRow()];
         return this.#screen(
           `${c.name}: voices`,
-          `${note ? `${note}\n\n` : ''}Pick the DM or a player to see the recurring voices Cuckoo has found for them in this campaign.`,
+          `${note ? `${note}\n\n` : ''}Pick a DM or a player to see the recurring voices Cuckoo has found for them in this campaign.`,
           components,
         );
       }
@@ -505,6 +519,7 @@ export class Panel {
       const label = new LabelBuilder().setLabel(clip(f.label, 45));
       if (f.description) label.setDescription(clip(f.description, 100));
       if (f.select) label.setStringSelectMenuComponent(f.select);
+      else if (f.users) label.setUserSelectMenuComponent(f.users);
       else {
         const input = new TextInputBuilder()
           .setCustomId(f.id)
@@ -722,23 +737,31 @@ export class Panel {
     },
 
     // People
-    async dm(interaction, { member, campaign: c }) {
+    async peopleedit(interaction, { member, campaign: c }) {
       if (!canManage(member, c, this.db)) return this.#deny(interaction, 'change this campaign');
-      const user = interaction.users.first();
-      if (user?.bot) throw new SettingsError('A bot can\'t be the DM.');
-      this.db.setDm(c.id, user?.id ?? null);
+      const pick = (id, ids) => {
+        const s = new UserSelectMenuBuilder().setCustomId(id).setMinValues(0).setMaxValues(LIMITS.perDropdown).setRequired(false);
+        if (ids.length) s.setDefaultUsers(ids.slice(0, LIMITS.perDropdown));
+        return s;
+      };
+      return interaction.showModal(
+        this.#modal(`ck:peoplesave:${c.id}`, `${c.name}: people`, [
+          { label: 'DM(s)', description: 'Transcribed as DM; can change everything in this campaign', users: pick('dms', c.dms) },
+          { label: 'Players', description: 'Everyone else in voice is a guest', users: pick('players', c.players.map((p) => p.userId)) },
+        ]),
+      );
+    },
+    async peoplesave(interaction, { member, campaign: c }) {
+      if (!canManage(member, c, this.db)) return this.#deny(interaction, 'change this campaign');
+      const ids = (id) => [...(interaction.fields.getSelectedUsers(id)?.values() ?? [])].filter((u) => !u.bot).map((u) => u.id);
+      const dms = ids('dms');
+      const players = ids('players');
+      this.db.setPeople(c.id, { dms, players });
       this.sync(c.id);
       const updated = this.db.campaign(c.id);
-      // Handing the DM role on can take away the caller's rights to this screen.
-      if (!canManage(member, updated, this.db)) return this.#show(interaction, await this.#campaignScreen(interaction, updated, `${user ? md(await this.displayName(interaction.guild, user.id)) : 'Nobody'} is the DM now.`));
+      // Taking yourself off the DMs can take away your rights to this screen.
+      if (!canManage(member, updated, this.db)) return this.#show(interaction, await this.#campaignScreen(interaction, updated, 'Saved. You\'re no longer a DM of this campaign.'));
       return this.#show(interaction, await this.#section(interaction, updated, 'people', 'Saved.'));
-    },
-    async players(interaction, { member, campaign: c }) {
-      if (!canManage(member, c, this.db)) return this.#deny(interaction, 'change this campaign');
-      const ids = interaction.users.filter((u) => !u.bot).map((u) => u.id);
-      this.db.setPlayers(c.id, ids);
-      this.sync(c.id);
-      return this.#show(interaction, await this.#section(interaction, this.db.campaign(c.id), 'people', 'Saved.'));
     },
     async charfor(interaction, { member, campaign: c }) {
       if (!canManage(member, c, this.db)) return this.#deny(interaction, 'change this campaign');
@@ -780,39 +803,39 @@ export class Panel {
     },
 
     // Schedule
-    async addslot(interaction, { member, campaign: c }) {
+    async slotzone(interaction, { member, campaign: c }) {
       if (!canManage(member, c, this.db)) return this.#deny(interaction, 'change this campaign');
-      const zones = new StringSelectMenuBuilder()
-        .setCustomId('tz')
-        .addOptions([
-          ...zoneChoices(this.config.timezone).map((z, i) => ({ label: clip(z.label, 100), value: z.tz, default: i === 0 })),
-          { label: 'Other: type its name below', value: OTHER_ZONE },
-        ]);
+      return this.#show(interaction, await this.#section(interaction, c, 'schedule', '', { zone: interaction.values[0] }));
+    },
+    async addslot(interaction, { member, campaign: c, b: zone }) {
+      if (!canManage(member, c, this.db)) return this.#deny(interaction, 'change this campaign');
+      const known = zoneChoices(this.config.timezone).find((z) => z.tz === zone);
+      const other = zone === OTHER_ZONE;
+      const tz = other ? OTHER_ZONE : (known?.tz ?? this.config.timezone);
       return interaction.showModal(
-        this.#modal(`ck:slotsave:${c.id}`, `${c.name}: add slot`, [
+        this.#modal(`ck:slotsave:${c.id}:${tz}`, `${c.name}: add slot`, [
           { id: 'days', label: 'Days', placeholder: 'fri, or mon thu, or weekdays', max: 60, required: true },
-          { id: 'start', label: 'Start', placeholder: '20:00 or 8pm', max: 12, required: true },
+          { id: 'start', label: 'Start', description: other ? undefined : `In ${known?.label ?? tz}`, placeholder: '20:00 or 8pm', max: 12, required: true },
           { id: 'end', label: 'End (at or before the start: the next day)', placeholder: 'midnight or 23:30', max: 12, required: true },
-          { label: 'Time zone of these times', select: zones },
-          { id: 'zone', label: 'Other time zone', placeholder: 'Only with "Other": e.g. Europe/Berlin', max: 60 },
+          ...(other ? [{ id: 'zone', label: 'Time zone', placeholder: 'e.g. Europe/Berlin', max: 60, required: true }] : []),
         ]),
       );
     },
-    async slotsave(interaction, { member, campaign: c }) {
+    async slotsave(interaction, { member, campaign: c, b: zone }) {
       if (!canManage(member, c, this.db)) return this.#deny(interaction, 'change this campaign');
-      const picked = interaction.fields.getStringSelectValues('tz')?.[0] ?? this.config.timezone;
-      const typed = interaction.fields.getTextInputValue('zone').trim();
+      const other = zone === OTHER_ZONE;
       let slots;
       try {
         slots = slotsFromForm({
           days: interaction.fields.getTextInputValue('days'),
           start: interaction.fields.getTextInputValue('start'),
           end: interaction.fields.getTextInputValue('end'),
-          tz: picked === OTHER_ZONE ? typed : picked,
+          tz: other ? interaction.fields.getTextInputValue('zone').trim() : zone,
         });
       } catch (err) {
         throw new SettingsError(err.message);
       }
+      const keep = { zone: other ? OTHER_ZONE : zone }; // the schedule screen keeps the zone picked
       await interaction.deferUpdate(); // the conflict check covers a year of every campaign on every server
       const campaigns = this.db.campaigns().filter((x) => this.client.guilds.cache.has(x.guildId));
       const clash = findConflict({ campaign: c, newSlots: slots, campaigns, maxSessions: this.config.maxSessions, now: Date.now() });
@@ -826,12 +849,12 @@ export class Panel {
         const note =
           `⚠ Not added: it clashes with **${md(clash.campaign.name)}**${where}, ${describeSlot(clash.slot, this.config.timezone, Date.now())}, ` +
           `first on ${discordTime(clash.start, 'F')}. (${why}; slots may touch, e.g. one ending at 8 PM and the next starting at 8 PM.)`;
-        return this.#show(interaction, await this.#section(interaction, c, 'schedule', note));
+        return this.#show(interaction, await this.#section(interaction, c, 'schedule', note, keep));
       }
       this.db.addSlots(c.id, slots);
       this.sync(c.id);
       const days = slots.map((s) => WEEKDAY_NAMES[s.weekday]).join(', ');
-      return this.#show(interaction, await this.#section(interaction, this.db.campaign(c.id), 'schedule', `Added ${days}.`));
+      return this.#show(interaction, await this.#section(interaction, this.db.campaign(c.id), 'schedule', `Added ${days}.`, keep));
     },
     async rmslot(interaction, { member, campaign: c }) {
       if (!canManage(member, c, this.db)) return this.#deny(interaction, 'change this campaign');
@@ -845,7 +868,7 @@ export class Panel {
       if (!canManage(member, c, this.db)) return this.#deny(interaction, 'change NPC names');
       return interaction.showModal(
         this.#modal(`ck:npcsave:${c.id}`, `${c.name}: NPCs`, [
-          { id: 'names', label: 'NPC names, one per line', long: true, max: 4000, value: c.npcs.join('\n') },
+          { id: 'names', label: 'NPC names, one per line', description: 'Several names for one NPC: Percival/Percy', long: true, max: 4000, value: c.npcs.join('\n') },
         ]),
       );
     },
@@ -874,7 +897,7 @@ export class Panel {
       const names = c.personas.filter((p) => p.ownerId === uid).map((p) => p.name);
       return interaction.showModal(
         this.#modal(`ck:personasave:${c.id}:${uid}`, 'Personas', [
-          { id: 'names', label: `Up to ${LIMITS.personasPerPlayer}, one per line`, description: 'Companions, pets, servants, talking items', long: true, max: 400, value: names.join('\n') },
+          { id: 'names', label: `Up to ${LIMITS.personasPerPlayer}, one per line`, description: 'Companions, pets, servants, talking items. Several names for one: Percival/Percy', long: true, max: 1000, value: names.join('\n') },
         ]),
       );
     },
@@ -895,18 +918,13 @@ export class Panel {
     async mypersonas(interaction, { member, campaign: c }) {
       return this.handlers.personaedit.call(this, interaction, { member, campaign: c, b: member.id });
     },
-    async myvoices(interaction, { member, campaign: c }) {
-      if (!(await this.#voiceAccess(member, c, member.id))) return this.#deny(interaction, 'see those voices');
-      await interaction.deferUpdate();
-      return this.#show(interaction, await this.#voicesScreen(interaction, c, member.id));
-    },
 
     // Voices
     async voicesof(interaction, { member, campaign: c }) {
       const uid = interaction.values[0];
       if (!canManage(member, c, this.db)) return this.#deny(interaction, 'see others\' voices');
       if (!this.#people(c).includes(uid)) {
-        return this.#show(interaction, await this.#section(interaction, c, 'voices', '⚠ Pick the DM or one of the players.'));
+        return this.#show(interaction, await this.#section(interaction, c, 'voices', '⚠ Pick a DM or one of the players.'));
       }
       await interaction.deferUpdate();
       return this.#show(interaction, await this.#voicesScreen(interaction, c, uid));
@@ -945,7 +963,7 @@ export class Panel {
       // a new name becomes one of their personas (clash-checked).
       if (name && !canManage(member, c, this.db)) {
         const p = c.players.find((x) => x.userId === uid);
-        const own = [p?.character, ...c.personas.filter((x) => x.ownerId === uid).map((x) => x.name)].filter(Boolean);
+        const own = [p?.character, ...c.personas.filter((x) => x.ownerId === uid).flatMap((x) => aliases(x.name))].filter(Boolean);
         if (!own.some((n) => n.toLowerCase() === name.toLowerCase())) {
           this.db.addPersona(c.id, uid, name);
           this.sync(c.id);

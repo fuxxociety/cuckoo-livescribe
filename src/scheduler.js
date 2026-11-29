@@ -114,7 +114,7 @@ export class Scheduler {
     const ch = guild.channels.cache.get(c.voiceChannelId);
     if (!ch?.isVoiceBased()) return 0;
     const humans = ch.members.filter((m) => !m.user.bot);
-    const listed = new Set([c.dmUserId, ...c.players.map((p) => p.userId)].filter(Boolean));
+    const listed = new Set([...c.dms, ...c.players.map((p) => p.userId)]);
     return listed.size ? humans.filter((m) => listed.has(m.id)).size : humans.size;
   }
 

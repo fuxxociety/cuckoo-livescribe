@@ -13,7 +13,8 @@ const FATAL_CODES = new Set([10003, 50001, 50013, 50083, 160005]);
  * Posts transcript lines to a thread, normally one line per message so 🎭/💬
  * reactions refer to exactly one line. Only during a real burst (backlog
  * building up against the rate limit) are queued lines packed into a single
- * message. Reactions on packed messages are ignored, not guessed at.
+ * message. 🎭/💬 and 🏷️ on packed messages are ignored, not guessed at;
+ * ❌/📝 act on the reacting person's own lines in them.
  */
 export class ChannelPoster {
   constructor(channel, { onSent, onLost } = {}) {
