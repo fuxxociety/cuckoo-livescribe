@@ -17,6 +17,7 @@ import { Panel } from './panel.js';
 import { dmLabel } from './names.js';
 import { LineNamer, NAME_EMOJI, nameCommand } from './linenames.js';
 import { DELETE_EMOJI, EDIT_EMOJI, LineActions } from './lineactions.js';
+import { ServerApprovals } from './approvals.js';
 import { log } from './log.js';
 
 // Exit codes: 0 = fatal configuration problem, don't restart (docker-compose
@@ -162,6 +163,7 @@ scheduler = new Scheduler({ client, db, config, transcriber, onCharacterBack: ch
 const panel = new Panel({ client, db, config, transcriber, scheduler, syncCampaign });
 const lineNamer = new LineNamer({ client, db, transcriber, displayName: (guild, id) => panel.displayName(guild, id) });
 const lineActions = new LineActions({ client, db, transcriber, syncCampaign });
+const approvals = new ServerApprovals({ client, db, onApproved: () => scheduler.tick() });
 
 // ---------------------------------------------------------------------------
 // Reactions: 🎭/💬 teach in/out of character; 🏷️ names a line's voice; ❌
@@ -180,6 +182,7 @@ client.on(Events.MessageReactionAdd, async (reaction, user) => {
     if (reaction.partial) await reaction.fetch();
     const message = reaction.message.partial ? await reaction.message.fetch() : reaction.message;
     if (message.author?.id !== client.user.id) return;
+    if (message.guildId && !approvals.approved(message.guildId)) return; // waiting for the host
 
     if (emoji === '✅') {
       await panel.confirmScribe(message, user);
@@ -246,14 +249,21 @@ client.once(Events.ClientReady, async (c) => {
   // In the background: Discord rate-limits command registration (e.g. after a
   // quick restart), and waiting for it must not hold up the scheduler.
   Promise.all(guilds.map((guild) => registerCommands(guild))).catch(() => {});
+  // Before the scheduler: servers from before approvals existed are approved here.
+  await approvals.start().catch((err) => log.warn('server approvals failed to start:', err.message));
   discordReady = true;
   maybeStartScheduler();
 });
 
 client.on(Events.GuildCreate, (guild) => {
   log.info(`joined ${guild.name}`);
-  registerCommands(guild);
-  scheduler.tick();
+  registerCommands(guild); // even while waiting, so /cuckoo can say so
+  approvals.onJoin(guild).catch((err) => log.warn(`could not ask about ${guild.name}:`, err.message));
+});
+
+client.on(Events.GuildDelete, (guild) => {
+  log.info(`no longer in ${guild.name ?? guild.id}`);
+  approvals.onLeave(guild).catch(() => {});
 });
 
 client.on(Events.VoiceStateUpdate, () => scheduler.tick());
@@ -270,8 +280,16 @@ client.on(Events.ChannelDelete, (channel) => {
 const ephemeral = (content, extra = {}) => ({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] }, ...extra });
 
 client.on(Events.InteractionCreate, async (interaction) => {
+  // The host's Approve / Leave, in a DM.
+  if (interaction.isButton() && interaction.customId.startsWith('ckh:')) {
+    return approvals.handle(interaction).catch((err) => log.error('server approval failed:', err.message));
+  }
   // Servers only, and only once discord.js has the server cached (guild, member permissions, the bot's member).
   if (!interaction.inCachedGuild()) return;
+  // A server the host hasn't approved: nothing but a note that it's waiting.
+  if (!approvals.approved(interaction.guildId)) {
+    return approvals.waiting(interaction).catch((err) => log.warn('could not answer a waiting server:', err.message));
+  }
   try {
     if (interaction.isChatInputCommand() && interaction.commandName === 'cuckoo') {
       const sub = interaction.options.getSubcommand();

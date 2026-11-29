@@ -91,7 +91,8 @@ export class Scheduler {
 
   /** Campaigns on servers the bot is in. */
   #campaigns() {
-    return this.db.campaigns().filter((c) => this.client.guilds.cache.has(c.guildId));
+    // Only servers the bot's host approved (see approvals.js).
+    return this.db.campaigns().filter((c) => this.client.guilds.cache.has(c.guildId) && this.db.serverApproved(c.guildId));
   }
 
   /** Has both channels (the scribe channel confirmed with ✅). */

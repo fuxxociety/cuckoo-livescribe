@@ -100,6 +100,20 @@ CREATE TABLE IF NOT EXISTS vocabulary (
   last_at     INTEGER NOT NULL,
   PRIMARY KEY (campaign_id, word)
 );
+-- Servers the bot is in, and whether its host (the bot application's owner)
+-- approved each one. Until then Cuckoo does nothing there.
+CREATE TABLE IF NOT EXISTS servers (
+  guild_id           TEXT PRIMARY KEY,
+  status             TEXT NOT NULL CHECK (status IN ('pending', 'approved')),
+  joined_at          INTEGER NOT NULL,
+  requested_by       TEXT,             -- who added the bot, if known
+  request_channel_id TEXT,             -- the approval DM sent to the host
+  request_message_id TEXT
+);
+CREATE TABLE IF NOT EXISTS meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS occurrence_threads (
   campaign_id          INTEGER NOT NULL REFERENCES campaigns (id) ON DELETE CASCADE,
   occurrence_start_utc INTEGER NOT NULL,
@@ -207,6 +221,64 @@ export class SettingsDb {
       this.db.exec('ROLLBACK');
       throw err;
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Servers and the host's approval of them
+
+  meta(key) {
+    return this.#q('SELECT value FROM meta WHERE key = ?').get(key)?.value ?? null;
+  }
+
+  setMeta(key, value) {
+    this.#q('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value').run(key, String(value));
+  }
+
+  server(guildId) {
+    const r = this.#q('SELECT * FROM servers WHERE guild_id = ?').get(guildId);
+    return r
+      ? {
+          guildId: r.guild_id,
+          status: r.status,
+          joinedAt: r.joined_at,
+          requestedBy: r.requested_by,
+          request: r.request_message_id ? { channelId: r.request_channel_id, messageId: r.request_message_id } : null,
+        }
+      : null;
+  }
+
+  serverApproved(guildId) {
+    return this.#q("SELECT 1 FROM servers WHERE guild_id = ? AND status = 'approved'").get(guildId) != null;
+  }
+
+  pendingServers() {
+    return this.#q("SELECT guild_id FROM servers WHERE status = 'pending'").all().map((r) => this.server(r.guild_id));
+  }
+
+  /** A server the bot was just added to: waiting for the host. Keeps an existing row. */
+  addPendingServer(guildId, requestedBy = null, now = Date.now()) {
+    this.#q("INSERT OR IGNORE INTO servers (guild_id, status, joined_at, requested_by) VALUES (?, 'pending', ?, ?)").run(guildId, now, requestedBy);
+  }
+
+  approveServer(guildId, now = Date.now()) {
+    this.#q(
+      `INSERT INTO servers (guild_id, status, joined_at) VALUES (?, 'approved', ?)
+       ON CONFLICT (guild_id) DO UPDATE SET status = 'approved'`,
+    ).run(guildId, now);
+  }
+
+  setServerRequest(guildId, channelId, messageId) {
+    this.#q('UPDATE servers SET request_channel_id = ?, request_message_id = ? WHERE guild_id = ?').run(channelId, messageId, guildId);
+  }
+
+  /** Records who asked, once; returns true if this is the first. */
+  setServerRequester(guildId, userId) {
+    return this.#q('UPDATE servers SET requested_by = ? WHERE guild_id = ? AND requested_by IS NULL').run(userId, guildId).changes === 1;
+  }
+
+  /** The bot left or was removed: a new invite has to be approved again. */
+  forgetServer(guildId) {
+    this.#q('DELETE FROM servers WHERE guild_id = ?').run(guildId);
   }
 
   // -------------------------------------------------------------------------

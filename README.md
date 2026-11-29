@@ -51,33 +51,24 @@ Without Docker (NVIDIA only): Node 24.15+ and uv, then `npm install`, `npm run s
 
 ## Quick start
 
-With the bot running:
+With the bot configured and running with its API key:
 
-1. **Invite it:** open the link the bot logs at startup (or
-   `https://discord.com/oauth2/authorize?client_id=YOUR_APP_ID&scope=bot+applications.commands&permissions=309238770768`)
-   and pick the server. Needs Manage Server there.
-2. **Create the campaign:** `/cuckoo setup` → **New campaign**: a name, and how many of its DMs and
-   players must be in voice before Cuckoo joins.
-3. **Channels** (in the campaign's **Change…** menu): pick the voice channel, then the scribe
-   channel, or use **Create scribe channel**. Verify afterward: React ✅ to Cuckoo's request in the scribe channel.
-4. **People:** **Edit DMs and players**. Give each player a character with **Set character
-   for…** → **Edit**, or let players use **My character** on the campaign screen.
+1. **Invite it:** Have one of the admins on your discord server visit the link the bot logs at startup to invite the bot to the server. Or use this link with YOUR_APP_ID from discord's bot API portal and pick the server.
+2. **Create the campaign:** `/cuckoo setup` → **New campaign**: a name, and how many the group must be in voice before Cuckoo will auto-join.
+3. **Channels** (in the campaign's **Change…** menu): pick the voice channel, then the scribe channel, or use **Create scribe channel**. Verify to confirm: React ✅ to Cuckoo's post in the channel.
+4. **People:** **Edit DMs and players**. Give each player a character with **Set character for…** → **Edit**, or let players use **My character** on the campaign screen.
 5. **Schedule:** pick the time zone, then **Add slot**: days (`fri`), start (`8pm`), end (`midnight`).
 
-Done: from 5 minutes before each slot, Cuckoo joins once enough of the campaign's people are in its
-voice channel, and posts lines as `DM` (`<name>-DM` with several DMs) and the characters' names. To test without waiting, join
-the voice channel and run `/cuckoo start`.
+Done: Cuckoo will watch the voice channel from 5 minutes before each timeslot, and will join once enough of the campaign's people are in the voice channel. It will post lines as `DM` (`<name>-DM` with several DMs) and the characters' names. To start manually without waiting, join the voice channel and run `/cuckoo start`.
 
 ## Using it
 
 **`/cuckoo setup`** opens a private panel. Everyone sees each campaign's channels, DM, characters
 and session times.
 
-| Who | Can change |
-|---|---|
-| Admins: Manage Server, or appointed in the panel | everything, including creating and deleting campaigns |
-| The campaign's DMs | everything in that campaign, including NPC names |
-| Players | their own character, personas (companions, pets, items) and voice names |
+Discord admins can change everything, including creating and deleting campaigns
+A campaign's DMs can change everything in their campaign, including recognized NPC names
+A campaign's registered player can change their own character, personas (companions, pets, items) and voice names
 
 - **Scribe channel:** one per campaign. Only the ✅ of whoever picked it counts, within 24 hours;
   until then nothing else is posted there.
@@ -89,17 +80,15 @@ and session times.
   another campaign's slot starts (5 minutes into it, if that's on another server).
 - **Slots can't overlap** another campaign's anywhere on the instance (with `max_sessions = 1`),
   and never overlap on the same server. They may touch: one ending at 8 PM, the next starting at
-  8 PM. A refused slot names the campaign, server and time it clashes with.
-- **Personas and NPCs** can have several names, `Percival/Percy`: any of them is recognized, and
-  transcripts use the longest.
+  8 PM. A refused slot will display the campaign, server and time it clashes with.
+- **Personas and NPCs** can have several names, `Percival/Percy`: any of them is recognized.
 - **Guests:** anyone in voice who isn't one of the campaign's DMs or players, or an appointed admin
   is transcribed under their Discord name. Nothing about them is stored. Bot accounts are never
   transcribed.
 - `/cuckoo start` (DMs and admins): starts the campaign whose voice channel you're in. Outside
   the campaign's slots it doesn't count toward `max_sessions` or stop for other servers' bookings;
   a slot on its own server takes over.
-- `/cuckoo stop` (anyone in that voice channel, its DMs or an admin): leaves. Auto-join stays paused until the slot ends
-  or the channel empties.
+- `/cuckoo stop` (For privacy, anyone in that voice channel can issue): The bot leaves voice and stops listening. Auto-join stays paused until the slot ends or the channel empties.
 - `/cuckoo status`: what's recording, the transcriber and the next sessions; DMs and admins
   also see learning progress.
 - **Fixing lines:** react ❌ to delete a line, or 📝 to edit it: Cuckoo sends you the line privately,
@@ -117,8 +106,13 @@ listening.
 
 ### Sharing your bot with other servers
 
-With **Public Bot** on (Developer Portal → Bot), anyone with the invite link can add Cuckoo and set
-up campaigns. On your instance that means:
+Turn **Public Bot** on (Developer Portal → Bot) and give their server's admin the invite link. When
+Cuckoo is added to a server, it DMs you (the bot application's owner) with the server and, if it can
+tell, who asked, plus **Approve** and **Deny**. Until you approve, it does nothing there; unanswered,
+it leaves after 3 days. Servers you own, and servers it was in before this, need no approval. You
+must share a server with the bot to get its DMs.
+
+Once approved, on your instance:
 
 - their slots compete with yours (see **Slots can't overlap**), so each side can see the other's
   campaign names;
