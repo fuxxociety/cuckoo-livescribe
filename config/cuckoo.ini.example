@@ -5,42 +5,23 @@
 ; comments. Settings left out use the defaults shown here.
 
 [discord]
-; The bot and where it works. All four are required.
-; Bot token: https://discord.com/developers/applications -> your app -> Bot -> Reset Token
+; Bot token (required): https://discord.com/developers/applications -> your app -> Bot -> Reset Token
+; Servers, channels, the DM, players, names and session times are set in
+; Discord with /cuckoo setup, not here.
 token =
-; Right-click the server / channel in Discord (Developer Mode on) -> Copy ID
-server =
-; Voice channel the table plays in (watched for auto-join, default for /cuckoo start)
-voice_channel =
-; Text channel the live transcript is posted to
-scribe_channel =
-
-[group]
-; Who runs the table. Right-click a user in Discord -> Copy User ID.
-; The DM's user ID (required). Labeled "DM" in the transcript; can set /cuckoo sessionday.
-dm =
-; Bot admins: user IDs allowed to run admin commands (/cuckoo sessionday) without
-; being the DM. Optional; comma-separated. The DM and anyone with Manage Server
-; can always run them.
-admins =
-
-[players]
-; One "Discord user ID = character name" per line. Unlisted users show their Discord name.
-111111111111111111 = Thorin
-222222222222222222 = Elowen
 
 [activation]
-; When Cuckoo joins and leaves the voice channel by itself.
-; Join automatically when at least min_users people (bots excluded) are in the
-; voice channel, but only on the day(s) set with /cuckoo sessionday.
-; /cuckoo start and /cuckoo stop always work.
-auto_join = true
+; When Cuckoo joins and leaves a campaign's voice channel by itself.
+; It joins from 5 minutes before one of the campaign's session slots, once at
+; least the campaign's minimum number of its DM and players are in the voice
+; channel. This is the minimum new campaigns start with; each campaign can
+; change it in /cuckoo setup. /cuckoo start and /cuckoo stop always work.
 min_users = 3
 ; Leave this many seconds after the last person (bots excluded) leaves the voice
-; channel. Dropping below min_users mid-session doesn't make it leave.
+; channel. Dropping below the minimum mid-session doesn't make it leave.
 leave_after_sec = 60
-; Each day's transcript goes in a "Session YYYY-MM-DD" thread in the scribe
-; channel; rejoining the same day continues that thread. Dated in this time zone.
+; The instance time zone: session times are shown in it, and each session's
+; "Session YYYY-MM-DD" thread is dated in it. A name like America/Chicago.
 timezone = America/Chicago
 
 [audio]
@@ -61,9 +42,11 @@ device = cuda
 compute_type = float16
 language = en
 beam_size = 5
-; Campaign vocabulary: names Whisper would otherwise misspell. A plain sentence
-; or a comma list, kept short (Whisper only reads ~200 tokens of it).
-prompt = Dungeons and Dragons session. Names: Strahd, Barovia, Ireena, Vallaki.
+; How many scheduled sessions the GPU runs at once, across all servers. With 1,
+; campaigns' session slots may touch but not overlap (a session can run 5
+; minutes past its slot while the next one joins 5 minutes early). Higher lets
+; that many campaigns' slots overlap. Manual /cuckoo start doesn't count.
+max_sessions = 1
 ; Running without Docker only: a python.exe to run the worker with instead of "uv run"
 ; python_exe = C:\path\to\worker\.venv\Scripts\python.exe
 

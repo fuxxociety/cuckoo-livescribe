@@ -1,29 +1,38 @@
 """Voice and intent learning for the Cuckoo scribe.
 
-Two learners, both trained continuously from normal play:
+Everything is learned per campaign, from people the campaign lists (its DM,
+its players and the server's appointed admins). Guests are only transcribed:
+nothing about them reaches this module.
 
-* Voice: per player, a speaker-embedding "fingerprint" plus pitch and voice
+* Voice: per person, a speaker-embedding "fingerprint" plus pitch and voice
   quality (HNR, jitter, shimmer) for every utterance of 1.5 s or more. Each
-  player's history is clustered. The dominant cluster (or the one holding their
-  out-of-character lines) is their natural voice; other clusters that recur
-  across many sessions are put-on voices. Tags only appear once a recurring
-  voice is established and a held-out check says the bot is right at least
-  TAG_CONFIDENCE of the time. Each recurring voice keeps its own identity, and
-  gets a character's name once the table's speech makes it clear (see
-  VoiceNamer): a name said just before the voice speaks, by whoever introduces
-  or addresses the character, or by the character introducing itself.
+  person's history is clustered once, across all their campaigns. The dominant
+  cluster (or the one holding their out-of-character lines) is their natural
+  voice. Other clusters that recur across many sessions *of one campaign* are
+  that campaign's put-on voices, each with its own check of when to tag. Tags
+  only appear once a recurring voice is established and a held-out check says
+  the bot is right at least TAG_CONFIDENCE of the time. Each recurring voice
+  keeps its own identity, and gets a character's name once the table's speech
+  makes it clear (see VoiceNamer), unless someone named it by hand.
 
-* Intent (in character vs out of character): a classifier over a sentence
-  embedding of the text, the voice-shift score, the speaker, and recent
-  context. It learns from labels: emoji reactions (strongest), spoken trigger
-  phrases, and confident voice tags (weak). It only tags once held-out
-  precision reaches TAG_CONFIDENCE with enough labelled examples.
+* Intent (in character vs out of character), one model per campaign: a
+  classifier over a sentence embedding of the text, the voice-shift score, the
+  speaker, and recent context. It learns from labels: emoji reactions
+  (strongest), spoken trigger phrases, and confident voice tags (weak). It only
+  tags once held-out precision reaches TAG_CONFIDENCE with enough labels.
+
+* Returning characters: a player re-added to a campaign shows under their
+  Discord name until their old character is back. When the table keeps using
+  that old name for them, the worker says so (character_back) and the bot
+  restores it.
 
 Spoken triggers ("out of character", "above table", a line starting "DM, ...")
 are explicit, so they tag immediately and also become training labels.
 
-Everything is stored in SQLite under CUCKOO_DATA_DIR. Audio is never stored,
-only features and text.
+Campaign details (who's the DM, players, characters, personas, NPCs, the free
+prompt) come from the bot in "campaign" messages. Everything learned is stored
+in SQLite (cuckoo.db) under CUCKOO_DATA_DIR. Audio is never stored, only
+features and text.
 """
 
 from __future__ import annotations
@@ -65,14 +74,14 @@ MIN_VOICE_ROWS = 60
 MAX_VOICE_ROWS = 3000
 CONTEXT_SEC = 60.0
 RETRAIN_EVERY = 25  # new strong labels between intent retrains
-RECLUSTER_EVERY = 200  # new voiced lines per player between re-clusterings
+RECLUSTER_EVERY = 200  # new voiced lines per person between re-clusterings
 WEAK_WEIGHT = 0.3  # weight of labels inferred from voice tags
 STRONG_SOURCES = ("reaction", "trigger")  # only these are used to check accuracy
 
 SPEAKER_MODEL = ("Wespeaker/wespeaker-voxceleb-resnet34-LM", "voxceleb_resnet34_LM.onnx")  # CC-BY-4.0
 TEXT_MODEL = "sentence-transformers/all-MiniLM-L6-v2"  # Apache-2.0
 PROSODY_KEYS = ("f0_med", "f0_iqr", "hnr", "jitter", "shimmer")
-# How much each prosody offset (from the player's own median) counts next to
+# How much each prosody offset (from the person's own median) counts next to
 # the unit-length fingerprint when grouping voices. The fingerprint identifies
 # *who* is speaking and moves little when someone only shifts pitch, so pitch
 # level carries real weight: 5 semitones up ~ 0.75, about the fingerprint
@@ -162,28 +171,15 @@ OWN_CHARACTER_WEIGHT = 0.5  # player talking about their own character: strong h
 CUE_WEIGHT = 0.3
 
 
-def _player_map() -> dict[str, str]:
-    """The [players] section of cuckoo.ini as {user_id: character}; the bot
-    passes it in GROUP_PLAYERS as "userId = Character" lines, after checking
-    it at startup. The DM ([group] dm) has no character of their own."""
-    raw = (os.environ.get("GROUP_PLAYERS") or "").strip()
-    out = {}
-    for line in raw.splitlines():
-        user_id, _, label = line.partition("=")
-        if user_id.strip().isdigit() and label.strip():
-            out[user_id.strip()] = label.strip()
-    return out
-
-
 class Cues:
-    def __init__(self) -> None:
+    def __init__(self, character_of: dict[str, str]) -> None:
         self.patterns = [re.compile(p, re.IGNORECASE) for p in CUE_PATTERNS]
-        self.character_of = _player_map()
+        self.character_of = character_of
         self.name_res = {
             name: re.compile(
                 rf"(?:\b{re.escape(name)}(?:'s)?\s+{_THIRD}\b|\b{_THIRD}\s+{re.escape(name)}\b)", re.IGNORECASE
             )
-            for name in self.character_of.values()
+            for name in set(character_of.values())
         }
 
     def detect(self, text: str, user_id: str) -> tuple[float, str] | None:
@@ -198,6 +194,51 @@ class Cues:
             if rx.search(text):
                 return CUE_WEIGHT, "game mechanics"
         return None
+
+
+# --------------------------------------------------------------------------
+# Campaigns, as the bot describes them
+
+
+class Campaign:
+    """One campaign's people and names, from the bot's "campaign" message:
+
+    {campaign_id, dm, players: [user ids], characters: {user: name},
+     personas: {user: [names]}, npcs: [names], prompt,
+     retired: {user: [old character names]}, added_at: {user: ms}}
+    """
+
+    def __init__(self, msg: dict) -> None:
+        self.id = int(msg["campaign_id"])
+        self.dm = str(msg["dm"]) if msg.get("dm") else None
+        self.players = [str(p) for p in msg.get("players") or []]
+        self.character_of = {str(u): str(n) for u, n in (msg.get("characters") or {}).items() if n}
+        self.personas = {str(u): [str(n) for n in v] for u, v in (msg.get("personas") or {}).items()}
+        self.npcs = [str(n) for n in msg.get("npcs") or []]
+        self.prompt = str(msg.get("prompt") or "")
+        self.retired = {str(u): [str(n) for n in v] for u, v in (msg.get("retired") or {}).items() if v}
+        self.added_at = {str(u): float(v) / 1000.0 for u, v in (msg.get("added_at") or {}).items()}
+        self.cues = Cues(self.character_of)
+
+    @property
+    def members(self) -> list[str]:
+        return ([self.dm] if self.dm else []) + self.players
+
+    def known_names(self) -> set[str]:
+        """Names the campaign itself lists: characters, personas, NPCs, and
+        the capitalized words of the free prompt (the group's own vocabulary)."""
+        names = set(self.character_of.values()) | set(self.npcs)
+        for v in self.personas.values():
+            names |= set(v)
+        names |= {_clean_name(w) for w in _TOKEN.findall(self.prompt)} - NAME_STOPWORDS
+        return {n for n in names if n}
+
+    def taken_names(self) -> set[str]:
+        """Every current character, persona and NPC name, lower-cased."""
+        names = set(self.character_of.values()) | set(self.npcs)
+        for v in self.personas.values():
+            names |= set(v)
+        return {n.lower() for n in names}
 
 
 # --------------------------------------------------------------------------
@@ -319,10 +360,12 @@ def prosody(audio: np.ndarray) -> dict[str, float | None]:
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
     id INTEGER PRIMARY KEY,          -- session start, ms since epoch (from the bot)
+    campaign_id INTEGER NOT NULL,
     ended_at REAL
 );
 CREATE TABLE IF NOT EXISTS utterances (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id INTEGER NOT NULL,
     session_id INTEGER NOT NULL,
     user_id TEXT NOT NULL,
     started_at REAL NOT NULL,        -- seconds since epoch
@@ -334,7 +377,7 @@ CREATE TABLE IF NOT EXISTS utterances (
     voice_shift REAL,                -- 1 - cosine similarity to natural voice, at the time
     ctx_self TEXT, ctx_table TEXT,   -- recent intent of this speaker / the table: ic|ooc|none
     label TEXT,                      -- ic|ooc (training label) or NULL
-    label_source TEXT,               -- reaction|trigger|voice
+    label_source TEXT,               -- reaction|trigger|voice|cue
     label_weight REAL,
     tag_intent TEXT, tag_source TEXT, tag_voice INTEGER,  -- what was shown in Discord
     message_id TEXT
@@ -342,13 +385,18 @@ CREATE TABLE IF NOT EXISTS utterances (
 CREATE INDEX IF NOT EXISTS utterances_user ON utterances(user_id);
 CREATE INDEX IF NOT EXISTS utterances_message ON utterances(message_id);
 CREATE INDEX IF NOT EXISTS utterances_session ON utterances(session_id, started_at);
-CREATE TABLE IF NOT EXISTS voices (  -- a player's recurring put-on voices, kept across re-clusterings
+CREATE INDEX IF NOT EXISTS utterances_campaign_user ON utterances(campaign_id, user_id);
+CREATE INDEX IF NOT EXISTS utterances_campaign_label ON utterances(campaign_id, label);
+CREATE TABLE IF NOT EXISTS voices (  -- a person's recurring put-on voices in a campaign, kept across re-clusterings
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id TEXT NOT NULL,
+    campaign_id INTEGER NOT NULL,
     centroid BLOB NOT NULL,          -- centre of the voice in fingerprint + pitch space
-    name TEXT,                       -- the character, once learned
+    name TEXT,                       -- the character, once learned or set by hand
+    name_source TEXT,                -- learned|manual (a manual name is never replaced by a learned one)
     updated_at REAL
 );
+CREATE INDEX IF NOT EXISTS voices_owner ON voices(user_id, campaign_id);
 """
 
 
@@ -366,6 +414,12 @@ class Store:
         self.db = sqlite3.connect(path, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
+        cols = [r[1] for r in self.db.execute("PRAGMA table_info(utterances)")]
+        if cols and "campaign_id" not in cols:
+            self.db.close()
+            raise RuntimeError(
+                f"{path} is from Cuckoo 0.x (no campaigns). Convert it, or move it away to start learning afresh"
+            )
         self.db.executescript(SCHEMA)
 
     def insert(self, **cols) -> int:
@@ -373,19 +427,30 @@ class Store:
         marks = ",".join("?" for _ in cols)
         return self.db.execute(f"INSERT INTO utterances ({keys}) VALUES ({marks})", tuple(cols.values())).lastrowid
 
-    def users(self) -> list[str]:
-        return [r[0] for r in self.db.execute("SELECT DISTINCT user_id FROM utterances")]
+    def users(self, campaign_ids: list[int] | None = None) -> list[str]:
+        if campaign_ids is None:
+            return [r[0] for r in self.db.execute("SELECT DISTINCT user_id FROM utterances")]
+        marks = ",".join("?" for _ in campaign_ids) or "NULL"
+        return [
+            r[0]
+            for r in self.db.execute(
+                f"SELECT DISTINCT user_id FROM utterances WHERE campaign_id IN ({marks})", tuple(campaign_ids)
+            )
+        ]
+
+    def campaign_ids(self) -> list[int]:
+        return [r[0] for r in self.db.execute("SELECT DISTINCT campaign_id FROM utterances")]
 
     def voice_rows(self, user_id: str) -> list[sqlite3.Row]:
         rows = self.db.execute(
-            "SELECT id, session_id, started_at, text, spk, f0_med, f0_iqr, hnr, jitter, shimmer, label FROM utterances "
-            "WHERE user_id = ? AND spk IS NOT NULL ORDER BY id DESC LIMIT ?",
+            "SELECT id, campaign_id, session_id, started_at, text, spk, f0_med, f0_iqr, hnr, jitter, shimmer, label "
+            "FROM utterances WHERE user_id = ? AND spk IS NOT NULL ORDER BY id DESC LIMIT ?",
             (user_id, MAX_VOICE_ROWS),
         ).fetchall()
         return rows[::-1]
 
     def session_lines(self, session_ids: list[int]) -> list[sqlite3.Row]:
-        """Every line of these sessions, all speakers, in time order."""
+        """Every stored line of these sessions, all speakers, in time order."""
         if not session_ids:
             return []
         marks = ",".join("?" for _ in session_ids)
@@ -395,26 +460,62 @@ class Store:
             tuple(session_ids),
         ).fetchall()
 
-    def voices(self, user_id: str) -> list[sqlite3.Row]:
-        return self.db.execute("SELECT id, centroid, name FROM voices WHERE user_id = ?", (user_id,)).fetchall()
+    def user_lines(self, campaign_id: int, user_id: str, since: float, limit: int = 2000) -> list[sqlite3.Row]:
+        rows = self.db.execute(
+            "SELECT id, session_id, user_id, started_at, text FROM utterances "
+            "WHERE campaign_id = ? AND user_id = ? AND started_at >= ? ORDER BY started_at DESC LIMIT ?",
+            (campaign_id, user_id, since, limit),
+        ).fetchall()
+        return rows[::-1]
 
-    def save_voice(self, voice_id: int | None, user_id: str, centroid: np.ndarray, name: str | None) -> int:
+    def voices(self, user_id: str, campaign_id: int) -> list[sqlite3.Row]:
+        return self.db.execute(
+            "SELECT id, centroid, name, name_source FROM voices WHERE user_id = ? AND campaign_id = ?",
+            (user_id, campaign_id),
+        ).fetchall()
+
+    def voice(self, voice_id: int) -> sqlite3.Row | None:
+        return self.db.execute(
+            "SELECT id, user_id, campaign_id, name, name_source FROM voices WHERE id = ?", (voice_id,)
+        ).fetchone()
+
+    def save_voice(
+        self, voice_id: int | None, user_id: str, campaign_id: int, centroid: np.ndarray, name: str | None,
+        source: str | None,
+    ) -> int:
         if voice_id is None:
             return self.db.execute(
-                "INSERT INTO voices (user_id, centroid, name, updated_at) VALUES (?, ?, ?, ?)",
-                (user_id, _blob(centroid), name, time.time()),
+                "INSERT INTO voices (user_id, campaign_id, centroid, name, name_source, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (user_id, campaign_id, _blob(centroid), name, source, time.time()),
             ).lastrowid
         self.db.execute(
-            "UPDATE voices SET centroid = ?, name = ?, updated_at = ? WHERE id = ?",
-            (_blob(centroid), name, time.time(), voice_id),
+            "UPDATE voices SET centroid = ?, name = ?, name_source = ?, updated_at = ? WHERE id = ?",
+            (_blob(centroid), name, source, time.time(), voice_id),
         )
         return voice_id
 
-    def labelled(self) -> list[sqlite3.Row]:
+    def rename_voice(self, voice_id: int, name: str | None) -> None:
+        self.db.execute(
+            "UPDATE voices SET name = ?, name_source = ?, updated_at = ? WHERE id = ?",
+            (name, "manual" if name else None, time.time(), voice_id),
+        )
+
+    def labelled(self, campaign_id: int) -> list[sqlite3.Row]:
         return self.db.execute(
             "SELECT id, session_id, user_id, txt, voice_shift, ctx_self, ctx_table, label, label_source, label_weight "
-            "FROM utterances WHERE label IS NOT NULL"
+            "FROM utterances WHERE campaign_id = ? AND label IS NOT NULL",
+            (campaign_id,),
         ).fetchall()
+
+    def drop_campaign(self, campaign_id: int) -> list[str]:
+        """Deletes everything learned in a campaign; returns whose lines went."""
+        users = self.users([campaign_id])
+        self.db.execute("BEGIN")
+        for table in ("utterances", "sessions", "voices"):
+            self.db.execute(f"DELETE FROM {table} WHERE campaign_id = ?", (campaign_id,))
+        self.db.execute("COMMIT")
+        return users
 
 
 # --------------------------------------------------------------------------
@@ -465,16 +566,16 @@ NAME_WINDOW_SEC = 30.0  # lines this soon before a voiced line count as evidence
 NAME_DECAY_SEC = 15.0  # ...weighted down the further back they are
 NAME_MIN_SESSIONS = 3  # a name must go with the voice in this many sessions
 NAME_MIN_WEIGHT = 3.0  # ...with at least this much evidence in total
-NAME_MIN_LIFT = 1.5  # ...said this much more around the voice than around the player's other lines
+NAME_MIN_LIFT = 1.5  # ...said this much more around the voice than around the person's other lines
 NAME_MARGIN = 2.0  # ...and beat the next candidate by this factor
 SELF_INTRO_WEIGHT = 3.0  # "I am Borin", said in the voice itself
 STRONG_WEIGHT = 2.0  # addressed ("Borin, ...", "I ask Borin") or introduced ("a dwarf named Borin")
+COMEBACK_MIN_SPEAKERS = 2  # a returning character's name, from at least this many others (or a self-introduction)
 
 _WORD = r"[A-Z][a-z]+(?:['’-][A-Za-z]+)?"
 _TOKEN = re.compile(rf"\b{_WORD}\b")
-_SELF_INTRO = re.compile(
-    rf"(?i:\b(?:i am|i'm|my name is|my name's|the name's|they call me|you may call me|call me)\s+)({_WORD})"
-)
+# Single capitalized words used to address or introduce someone: how proper
+# nouns are mined from the table's speech (see VoiceNamer._proper_nouns).
 _STRONG = [
     re.compile(rf"(?i:\b(?:named|called|name is|name's|known as)\s+)({_WORD})"),  # introduced
     re.compile(rf"^\W*({_WORD})\s*[,!?]"),  # "Borin, what do you know?"
@@ -484,6 +585,12 @@ _STRONG = [
         rf"talk to|talks to|speak to|speak with|talk with|turn to|turns to|approach|approaches)\s+)({_WORD})"
     ),
 ]
+_INTRODUCED = r"(?:named|called|name is|name's|known as)"
+_ADDRESSED = (
+    r"(?:hey|hi|hello|greetings|thanks|thank you|excuse me|ask|asks|tell|tells|talk to|talks to|speak to|"
+    r"speak with|talk with|turn to|turns to|approach|approaches)"
+)
+_SELF = r"(?:i am|i'm|my name is|my name's|the name's|they call me|you may call me|call me)"
 # Capitalized words that are never a character's name.
 NAME_STOPWORDS = set(
     "I I'm I'll I'd I've Im Ill Id Ive DM GM OK Okay Ok Yeah Yes Yep No Nope Oh Ah Uh Um Hmm Hey Hi Hello Well "
@@ -500,24 +607,80 @@ def _clean_name(word: str) -> str:
     return re.sub(r"['’]s$", "", word)
 
 
+class NameMatcher:
+    """Finds candidate names in a line, whole names only, so multi-word
+    personas and NPCs ("Rex the dog") work too.
+
+    Names the campaign lists (`known`) match in any case; names mined from
+    speech match only when written with a capital, as Whisper writes names.
+    """
+
+    def __init__(self, names: set[str], known: set[str]) -> None:
+        self.by_lower = {n.lower(): n for n in names}
+        self.known = {n.lower() for n in known}
+        self.ok = bool(names)
+        if not self.ok:
+            return
+        alt = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+        name = rf"(?<![\w'’])({alt})(?:['’]s)?(?![\w])"
+        self.mention = re.compile(name, re.IGNORECASE)
+        self.strong = [
+            re.compile(rf"\b{_INTRODUCED}\s+{name}", re.IGNORECASE),
+            re.compile(rf"^\W*{name}\s*[,!?]", re.IGNORECASE),
+            re.compile(rf",\s*{name}\W*$", re.IGNORECASE),
+            re.compile(rf"\b{_ADDRESSED}\s+{name}", re.IGNORECASE),
+        ]
+        self.intro = re.compile(rf"\b{_SELF}\s+{name}", re.IGNORECASE)
+
+    def _name(self, matched: str) -> str | None:
+        key = matched.lower()
+        found = self.by_lower.get(key)
+        if found is None or (key not in self.known and not matched[:1].isupper()):
+            return None
+        return found
+
+    def evidence(self, text: str) -> dict[str, float]:
+        """{name: weight} for the names said in this line."""
+        if not self.ok:
+            return {}
+        found: dict[str, float] = {}
+        for m in self.mention.finditer(text):
+            n = self._name(m.group(1))
+            if n:
+                found[n] = max(found.get(n, 0.0), 1.0)
+        for rx in self.strong:
+            for m in rx.finditer(text):
+                n = self._name(m.group(1))
+                if n:
+                    found[n] = STRONG_WEIGHT
+        return found
+
+    def self_intros(self, text: str) -> set[str]:
+        if not self.ok:
+            return set()
+        return {n for n in (self._name(m.group(1)) for m in self.intro.finditer(text)) if n}
+
+
 class VoiceNamer:
-    """Learns which character each recurring put-on voice belongs to.
+    """Learns which character each recurring put-on voice in a campaign belongs to.
 
     A character's voice tends to follow its name: the DM introduces "a dwarf
     named Borin", a player asks "Borin, what do you know?", and Borin answers
     in his own voice. So every name said in the 30 s before a voiced line
     counts towards that voice, and more when it's an address, an introduction,
     or the voice introducing itself. A name is only accepted once it goes with
-    the voice far more than with the player's other lines, across several
+    the voice far more than with the person's other lines, across several
     sessions, and clearly beats every other candidate.
+
+    Candidates: any name the campaign lists (characters, personas, NPCs, the
+    free prompt) and proper nouns picked up from the table's speech. Other
+    players' characters are left out.
     """
 
-    def __init__(self, store: Store, character_of: dict[str, str]) -> None:
+    def __init__(self, store: Store, campaign: Campaign) -> None:
         self.store = store
-        self.character_of = character_of
-        # Names in the Whisper prompt are the group's own proper nouns.
-        prompt = os.environ.get("WHISPER_PROMPT") or ""
-        self.known = {_clean_name(w) for w in _TOKEN.findall(prompt)} - NAME_STOPWORDS
+        self.campaign = campaign
+        self.known = campaign.known_names()
 
     def _proper_nouns(self, lines: list[sqlite3.Row]) -> set[str]:
         """Words written capitalized mid-sentence, or used to address or introduce
@@ -538,24 +701,19 @@ class VoiceNamer:
                         capital[word] += 1
         return {w for w, n in capital.items() if n >= 2 and lower[w.lower()] <= n}
 
-    def _evidence(self, text: str, names: set[str]) -> dict[str, float]:
-        found = {_clean_name(w): 1.0 for w in _TOKEN.findall(text)}
-        for rx in _STRONG:
-            for w in rx.findall(text):
-                found[_clean_name(w)] = STRONG_WEIGHT
-        return {w: v for w, v in found.items() if w in names}
-
     def names(self, user_id: str, rows: list[sqlite3.Row], clusters: np.ndarray, voices: list) -> dict:
-        """{cluster: name} for the put-on voices whose name is clear."""
+        """{cluster: name} for the put-on voices whose name is clear. `rows` are
+        this person's voiced lines in this campaign, `clusters` their clusters."""
         import bisect
 
         sessions = sorted({r["session_id"] for r in rows})
         lines = self.store.session_lines(sessions)
-        own = self.character_of.get(user_id)
-        others = {c for u, c in self.character_of.items() if u != user_id}
-        names = ((self._proper_nouns(lines) | self.known) - NAME_STOPWORDS) - others
+        own = self.campaign.character_of.get(user_id)
+        others = {c.lower() for u, c in self.campaign.character_of.items() if u != user_id}
+        names = {n for n in ((self._proper_nouns(lines) | self.known) - NAME_STOPWORDS) if n.lower() not in others}
         if not names:
             return {}
+        matcher = NameMatcher(names, self.known)
 
         by_session: dict[int, list[sqlite3.Row]] = defaultdict(list)
         for line in lines:
@@ -575,14 +733,12 @@ class VoiceNamer:
             for k in range(bisect.bisect_left(st, t - NAME_WINDOW_SEC), bisect.bisect_left(st, t)):
                 line = ls[k]
                 if line["id"] not in cache:
-                    cache[line["id"]] = self._evidence(line["text"], names)
+                    cache[line["id"]] = matcher.evidence(line["text"])
                 decay = math.exp(-(t - line["started_at"]) / NAME_DECAY_SEC)
                 for w, v in cache[line["id"]].items():
                     ev[w] = max(ev.get(w, 0.0), v * decay)
-            for w in _SELF_INTRO.findall(row["text"]):
-                w = _clean_name(w)
-                if w in names:
-                    ev[w] = max(ev.get(w, 0.0), SELF_INTRO_WEIGHT)
+            for w in matcher.self_intros(row["text"]):
+                ev[w] = max(ev.get(w, 0.0), SELF_INTRO_WEIGHT)
             for w, v in ev.items():
                 weight[cluster][w] += v
                 seen_in[cluster][w].add(sid)
@@ -607,29 +763,88 @@ class VoiceNamer:
         return out
 
 
+def comeback(store: Store, campaign: Campaign, user_id: str) -> str | None:
+    """A re-added player's old character, once the table's speech shows it's
+    back: their old name said just before they speak, by at least two other
+    people with total weight NAME_MIN_WEIGHT, or the player introducing
+    themselves by it. Only lines since they were re-added count. None until then."""
+    import bisect
+
+    if campaign.character_of.get(user_id):
+        return None
+    taken = campaign.taken_names()
+    candidates = {n for n in campaign.retired.get(user_id, []) if n.lower() not in taken}
+    if not candidates:
+        return None
+    matcher = NameMatcher(candidates, candidates)
+    rows = store.user_lines(campaign.id, user_id, campaign.added_at.get(user_id, 0.0))
+    if not rows:
+        return None
+    lines = store.session_lines(sorted({r["session_id"] for r in rows}))
+    by_session: dict[int, list[sqlite3.Row]] = defaultdict(list)
+    for line in lines:
+        by_session[line["session_id"]].append(line)
+    starts = {s: [line["started_at"] for line in ls] for s, ls in by_session.items()}
+
+    weight: dict[str, float] = defaultdict(float)
+    speakers: dict[str, set] = defaultdict(set)
+    for row in rows:
+        if matcher.self_intros(row["text"]):
+            return next(iter(matcher.self_intros(row["text"])))
+        t, ls, st = row["started_at"], by_session[row["session_id"]], starts[row["session_id"]]
+        ev: dict[str, float] = {}
+        for k in range(bisect.bisect_left(st, t - NAME_WINDOW_SEC), bisect.bisect_left(st, t)):
+            line = ls[k]
+            if line["user_id"] == user_id:
+                continue
+            decay = math.exp(-(t - line["started_at"]) / NAME_DECAY_SEC)
+            for w, v in matcher.evidence(line["text"]).items():
+                ev[w] = max(ev.get(w, 0.0), v * decay)
+                speakers[w].add(line["user_id"])
+        for w, v in ev.items():
+            weight[w] += v
+    for w in sorted(candidates, key=lambda n: -weight[n]):
+        if weight[w] >= NAME_MIN_WEIGHT and len(speakers[w]) >= COMEBACK_MIN_SPEAKERS:
+            return w
+    return None
+
+
+class CampaignVoices:
+    """One person's recurring put-on voices in one campaign."""
+
+    def __init__(self) -> None:
+        self.clf = None
+        self.centroids: np.ndarray | None = None
+        self.ids: list[int | None] = []
+        self.names: list[str | None] = []
+        self.sources: list[str | None] = []
+        self.lines: list[int] = []
+        self.sessions: list[int] = []
+        self.status = ""
+        self.names_note = ""
+
+
 class VoiceModel:
-    """One player's natural voice and any established put-on voices."""
+    """One person's natural voice (from all their campaigns) and their
+    established put-on voices in each campaign."""
 
     def __init__(
-        self, user_id: str, rows: list[sqlite3.Row], store: Store | None = None, namer: VoiceNamer | None = None
+        self, user_id: str, rows: list[sqlite3.Row], store: Store | None = None,
+        namers: dict[int, VoiceNamer] | None = None,
     ) -> None:
         self.user_id = user_id
         self.natural: np.ndarray | None = None
-        self.clf = None
-        self.centroids: np.ndarray | None = None  # one per recurring put-on voice
-        self.voice_names: list[str | None] = []
-        self.names_note = ""
+        self.by_campaign: dict[int, CampaignVoices] = {}
         self.status = f"{len(rows)} voiced lines (needs {MIN_VOICE_ROWS} to learn a natural voice)"
         if len(rows) < MIN_VOICE_ROWS:
             return
 
         from sklearn.cluster import AgglomerativeClustering
-        from sklearn.metrics import silhouette_score
 
         emb = np.stack([_vec(r["spk"]) for r in rows])
         pros = np.array([[np.nan if r[k] is None else r[k] for k in PROSODY_KEYS] for r in rows], dtype=np.float64)
-        ids = np.array([r["id"] for r in rows])
         sessions = np.array([r["session_id"] for r in rows])
+        campaigns = np.array([r["campaign_id"] for r in rows])
         ooc = np.array([r["label"] == "ooc" for r in rows])
 
         self.p_median = np.nan_to_num(np.nanmedian(pros, axis=0), nan=0.0)
@@ -645,92 +860,133 @@ class VoiceModel:
         self.natural = space[is_nat].mean(axis=0)
         self.p_mean = np.nanmean(pros[is_nat], axis=0)
         self.p_std = np.nanstd(pros[is_nat], axis=0) + 1e-6
+        self.status = f"natural voice learned from {is_nat.sum()} lines"
 
+        for cid in sorted(set(campaigns.tolist())):
+            self.by_campaign[cid] = self._campaign(
+                cid, campaigns == cid, rows, emb, pros, space, clusters, labels, is_nat, sessions, store,
+                (namers or {}).get(cid) if namers is not None else None,
+            )
+
+    def _campaign(self, cid, in_c, rows, emb, pros, space, clusters, labels, is_nat, sessions, store, namer):
+        from sklearn.metrics import silhouette_score
+
+        cv = CampaignVoices()
+        nat = clusters[is_nat][0]
         established = [
             c
-            for c, size in zip(labels, sizes)
-            if c != nat and size >= VOICE_MIN_LINES and len(set(sessions[clusters == c])) >= VOICE_MIN_SESSIONS
+            for c in labels
+            if c != nat
+            and ((clusters == c) & in_c).sum() >= VOICE_MIN_LINES
+            and len(set(sessions[(clusters == c) & in_c].tolist())) >= VOICE_MIN_SESSIONS
         ]
-        candidates = len(labels) - 1
+        candidates = len({c for c in clusters[in_c].tolist() if c != nat})
         if not established:
-            self.status = (
-                f"natural voice learned from {is_nat.sum()} lines; {candidates} other voice cluster(s), "
+            cv.status = (
+                f"{candidates} other voice cluster(s) here, "
                 f"none yet seen in {VOICE_MIN_SESSIONS}+ sessions with {VOICE_MIN_LINES}+ lines"
             )
-            return
+            return cv
         if store is not None:
-            self._identify(space, clusters, established, rows, store, namer)
+            self._identify(cv, cid, in_c, space, clusters, established, rows, sessions, store, namer)
 
-        use = is_nat | np.isin(clusters, established)
+        use = is_nat | (np.isin(clusters, established) & in_c)
         y = ~is_nat[use]
         sample = np.flatnonzero(use)
         if sample.size > 1500:
             sample = np.random.default_rng(0).choice(sample, 1500, replace=False)
         separation = float(silhouette_score(space[sample], ~is_nat[sample], metric="euclidean"))
         if separation < VOICE_MIN_SEPARATION:
-            self.status = (
+            cv.status = (
                 f"{len(established)} recurring voice(s) found but not distinct enough yet "
                 f"(separation {separation:.2f} < {VOICE_MIN_SEPARATION})"
             )
-            return
+            return cv
 
         x = self._features(emb[use], pros[use])
         hold = _session_holdout(sessions[use], np.ones(int(use.sum()), dtype=bool))
         if hold is None or len(set(y[~hold].tolist())) < 2 or not hold.any():
-            self.status = f"{len(established)} recurring voice(s); waiting for more sessions to check against"
-            return
+            cv.status = f"{len(established)} recurring voice(s); waiting for more sessions to check against"
+            return cv
         clf = _logreg().fit(x[~hold], y[~hold])
         ok, hits, precision = _precision_gate(clf.predict_proba(x[hold])[:, 1], y[hold])
         if not ok:
-            self.status = (
+            cv.status = (
                 f"{len(established)} recurring voice(s); held-out precision {precision:.0%} on {hits} confident "
                 f"lines (needs {CONFIDENCE:.0%} on {MIN_HOLDOUT_HITS}+)"
             )
-            return
-        self.clf = _logreg().fit(x, y)
-        self.status = (
+            return cv
+        cv.clf = _logreg().fit(x, y)
+        cv.status = (
             f"TAGGING: {len(established)} recurring voice(s), separation {separation:.2f}, "
             f"held-out precision {precision:.0%} on {hits} lines"
         )
+        return cv
 
-    def _identify(self, space, clusters, established, rows, store: Store, namer: VoiceNamer | None) -> None:
+    def _identify(self, cv, cid, in_c, space, clusters, established, rows, sessions, store: Store, namer) -> None:
         """Match this clustering's put-on voices to the stored ones (clusters are
         renumbered on every re-clustering; the stored voice keeps its name), then
-        name any whose character the table's speech makes clear."""
-        centroids = np.stack([space[clusters == c].mean(axis=0) for c in established])
-        stored = [(s["id"], _vec(s["centroid"]), s["name"]) for s in store.voices(self.user_id)]
+        name any whose character the table's speech makes clear. A name set by
+        hand is never replaced."""
+        centroids = np.stack([space[(clusters == c) & in_c].mean(axis=0) for c in established])
+        stored = [(s["id"], _vec(s["centroid"]), s["name"], s["name_source"]) for s in store.voices(self.user_id, cid)]
         used: set[int] = set()
         ids: list[int | None] = []
         names: list[str | None] = []
+        sources: list[str | None] = []
         for centroid in centroids:
             near = [
-                (float(np.linalg.norm(v - centroid)), vid, name)
-                for vid, v, name in stored
+                (float(np.linalg.norm(v - centroid)), vid, name, source)
+                for vid, v, name, source in stored
                 if vid not in used and v.shape == centroid.shape
             ]
             near = [n for n in near if n[0] < VOICE_CLUSTER_DIST]
             if near:
-                _, vid, name = min(near)
+                _, vid, name, source = min(near)
                 used.add(vid)
                 ids.append(vid)
                 names.append(name)
+                sources.append(source)
             else:
                 ids.append(None)
                 names.append(None)
-        learned = namer.names(self.user_id, rows, clusters, established) if namer else {}
+                sources.append(None)
+        if namer is not None:
+            idx = np.flatnonzero(in_c)
+            learned = namer.names(self.user_id, [rows[i] for i in idx], clusters[idx], established)
+        else:
+            learned = {}
         for k, c in enumerate(established):
-            names[k] = learned.get(c, names[k])
-            store.save_voice(ids[k], self.user_id, centroids[k], names[k])
-        self.centroids = centroids
-        self.voice_names = names
-        own = namer.character_of.get(self.user_id) if namer else None
+            if sources[k] != "manual" and c in learned:
+                names[k], sources[k] = learned[c], "learned"
+            ids[k] = store.save_voice(ids[k], self.user_id, cid, centroids[k], names[k], sources[k])
+        cv.centroids = centroids
+        cv.ids = ids
+        cv.names = names
+        cv.sources = sources
+        cv.lines = [int(((clusters == c) & in_c).sum()) for c in established]
+        cv.sessions = [len(set(sessions[(clusters == c) & in_c].tolist())) for c in established]
+        own = namer.campaign.character_of.get(self.user_id) if namer else None
         named = [f"{n} (own character)" if n == own else n for n in names if n]
         unnamed = len(names) - len(named)
         parts = ([", ".join(named)] if named else []) + ([f"{unnamed} not named yet"] if unnamed else [])
-        self.names_note = f". Voices: {'; '.join(parts)}"
+        cv.names_note = f". Voices: {'; '.join(parts)}"
+
+    def campaign_status(self, cid: int) -> str:
+        cv = self.by_campaign.get(cid)
+        if cv is None:
+            return self.status
+        return f"{self.status}; {cv.status}{cv.names_note}"
+
+    def rename(self, voice_id: int, name: str | None) -> None:
+        for cv in self.by_campaign.values():
+            for k, vid in enumerate(cv.ids):
+                if vid == voice_id:
+                    cv.names[k] = name
+                    cv.sources[k] = "manual" if name else None
 
     def _space(self, emb: np.ndarray, pros: np.ndarray) -> np.ndarray:
-        """Fingerprint plus weighted prosody offsets from this player's median."""
+        """Fingerprint plus weighted prosody offsets from this person's median."""
         offsets = np.nan_to_num(pros - self.p_median, nan=0.0) * PROSODY_WEIGHTS
         return np.hstack([emb, offsets])
 
@@ -743,22 +999,23 @@ class VoiceModel:
         return np.array([[np.nan if pros.get(k) is None else pros[k] for k in PROSODY_KEYS]], dtype=np.float64)
 
     def shift(self, spk: np.ndarray, pros: dict) -> float | None:
-        """Distance from this player's natural voice (fingerprint + pitch)."""
+        """Distance from this person's natural voice (fingerprint + pitch)."""
         if self.natural is None:
             return None
         return float(np.linalg.norm(self._space(spk[None], self._row(pros))[0] - self.natural))
 
-    def predict(self, spk: np.ndarray, pros: dict) -> tuple[bool, float | None, str | None]:
-        """(putting on a voice?, confidence, the character's name if learned)."""
-        if self.clf is None:
+    def predict(self, spk: np.ndarray, pros: dict, cid: int) -> tuple[bool, float | None, str | None]:
+        """(putting on one of this campaign's voices?, confidence, the character's name if known)."""
+        cv = self.by_campaign.get(cid)
+        if cv is None or cv.clf is None:
             return False, None, None
-        p = float(self.clf.predict_proba(self._features(spk[None], self._row(pros)))[0, 1])
+        p = float(cv.clf.predict_proba(self._features(spk[None], self._row(pros)))[0, 1])
         if p < CONFIDENCE:
             return False, p, None
         name = None
-        if self.centroids is not None:
+        if cv.centroids is not None:
             point = self._space(spk[None], self._row(pros))[0]
-            name = self.voice_names[int(np.argmin(np.linalg.norm(self.centroids - point, axis=1)))]
+            name = cv.names[int(np.argmin(np.linalg.norm(cv.centroids - point, axis=1)))]
         return True, p, name
 
 
@@ -766,7 +1023,7 @@ CTX_VALUES = ("ic", "ooc", "none")
 
 
 class IntentModel:
-    """In character (ic) vs out of character (ooc)."""
+    """In character (ic) vs out of character (ooc), for one campaign."""
 
     def __init__(self) -> None:
         self.clf = None
@@ -832,76 +1089,129 @@ class Learner:
         started = time.perf_counter()
         self.store = Store(os.path.join(DATA_DIR, "cuckoo.db"))
         self.triggers = Triggers()
-        self.cues = Cues()
-        self.namer = VoiceNamer(self.store, self.cues.character_of)
+        self.campaigns: dict[int, Campaign] = {}
         self.speaker = SpeakerEmbedder()
         self.text = TextEmbedder()
-        self.intent = IntentModel()
+        self.intents: dict[int, IntentModel] = {}
         self.voices: dict[str, VoiceModel] = {}
-        self.mode: dict[str, tuple[str, float]] = {}  # user -> (label, utterance end) for trigger carry-over
-        self.recent: list[tuple[float, str, str]] = []  # (end time, user, effective intent)
-        self.new_labels = 0
+        # Per live session, so two sessions at once never mix.
+        self.mode: dict[tuple[int, str], tuple[str, float]] = {}  # (session, user) -> (label, end) for carry-over
+        self.recent: dict[int, list[tuple[float, str, str]]] = defaultdict(list)  # session -> (end, user, intent)
+        self.new_labels: dict[int, int] = defaultdict(int)
         self.new_voiced: dict[str, int] = defaultdict(int)
-        self.intent.train(self.store.labelled())
+        self.pending_retrain: set[int] = set()
+        for cid in self.store.campaign_ids():
+            self._train_intent(cid)
+        # Names come with the campaign messages, after startup: until then
+        # voices keep the names they already had.
         for user_id in self.store.users():
-            self._recluster(user_id)
-        log(f"ready in {time.perf_counter() - started:.1f}s; intent {self.intent.status}")
+            self._recluster(user_id, naming=False)
+        log(f"ready in {time.perf_counter() - started:.1f}s; {len(self.intents)} campaign(s), {len(self.voices)} people")
 
-    def _recluster(self, user_id: str) -> None:
-        self.voices[user_id] = VoiceModel(user_id, self.store.voice_rows(user_id), self.store, self.namer)
+    def campaign(self, cid: int) -> Campaign:
+        c = self.campaigns.get(cid)
+        if c is None:  # lines before the bot described it: no names known yet
+            c = self.campaigns[cid] = Campaign({"campaign_id": cid})
+        return c
+
+    def set_campaign(self, msg: dict) -> None:
+        c = Campaign(msg)
+        self.campaigns[c.id] = c
+
+    def drop_campaign(self, cid: int) -> None:
+        users = self.store.drop_campaign(cid)
+        self.campaigns.pop(cid, None)
+        self.intents.pop(cid, None)
+        self.pending_retrain.discard(cid)
+        for user_id in users:
+            self._recluster(user_id)
+        log(f"campaign {cid} forgotten ({len(users)} people's lines)")
+
+    def _train_intent(self, cid: int) -> None:
+        self.intents.setdefault(cid, IntentModel()).train(self.store.labelled(cid))
+        self.new_labels[cid] = 0
+
+    def _recluster(self, user_id: str, naming: bool = True) -> None:
+        namers = None
+        if naming:
+            cids = {r["campaign_id"] for r in self.store.voice_rows(user_id)}
+            namers = {cid: VoiceNamer(self.store, self.campaign(cid)) for cid in cids if cid in self.campaigns}
+        self.voices[user_id] = VoiceModel(user_id, self.store.voice_rows(user_id), self.store, namers)
         self.new_voiced[user_id] = 0
 
-    def _context(self, user_id: str, at: float) -> tuple[str, str]:
-        self.recent = [r for r in self.recent if at - r[0] <= CONTEXT_SEC]
-        mine = [r[2] for r in self.recent if r[1] == user_id]
-        table = [r[2] for r in self.recent if r[1] != user_id]
+    def _context(self, session_id: int, user_id: str, at: float) -> tuple[str, str]:
+        recent = self.recent[session_id] = [r for r in self.recent[session_id] if at - r[0] <= CONTEXT_SEC]
+        mine = [r[2] for r in recent if r[1] == user_id]
+        table = [r[2] for r in recent if r[1] != user_id]
         return (mine[-1] if mine else "none"), (table[-1] if table else "none")
 
-    def session(self, session_id: int, ended: bool = False) -> None:
-        self.store.db.execute("INSERT OR IGNORE INTO sessions (id) VALUES (?)", (session_id,))
-        if ended:
-            self.store.db.execute("UPDATE sessions SET ended_at = ? WHERE id = ?", (time.time(), session_id))
-            self.retrain()
+    def session(self, session_id: int, cid: int, ended: bool = False, retrain_now: bool = True) -> None:
+        self.store.db.execute("INSERT OR IGNORE INTO sessions (id, campaign_id) VALUES (?, ?)", (session_id, cid))
+        if not ended:
+            return
+        self.store.db.execute("UPDATE sessions SET ended_at = ? WHERE id = ?", (time.time(), session_id))
+        self.recent.pop(session_id, None)
+        for key in [k for k in self.mode if k[0] == session_id]:
+            del self.mode[key]
+        if retrain_now:
+            self.retrain([cid])
+        else:
+            self.pending_retrain.add(cid)  # the bot asks for it once it's idle
 
-    def retrain(self) -> None:
+    def retrain(self, cids: list[int] | None = None) -> None:
+        """Retrains these campaigns (default: any held back), and re-clusters
+        their people. Clustering is per person, across their campaigns."""
+        if cids is None:
+            cids = sorted(self.pending_retrain)
+        if not cids:
+            return
         t = time.perf_counter()
-        self.intent.train(self.store.labelled())
-        self.new_labels = 0
-        for user_id in self.store.users():
+        for cid in cids:
+            self._train_intent(cid)
+            self.pending_retrain.discard(cid)
+        users = self.store.users(cids)
+        for user_id in users:
             self._recluster(user_id)
-        log(f"retrained in {time.perf_counter() - t:.1f}s")
+        log(f"retrained {len(cids)} campaign(s), {len(users)} people in {time.perf_counter() - t:.1f}s")
 
-    def process(self, *, audio: np.ndarray, text: str, user_id: str, session_id: int, started_at: float, ended_at: float) -> dict:
-        self.session(session_id)
+    def process(
+        self, *, audio: np.ndarray, text: str, user_id: str, campaign_id: int, session_id: int,
+        started_at: float, ended_at: float,
+    ) -> dict:
+        cid = campaign_id
+        camp = self.campaign(cid)
+        self.session(session_id, cid)
         duration = len(audio) / 16000.0
         spk = self.speaker(audio) if duration >= MIN_VOICE_AUDIO_SEC else None
         pros = prosody(audio) if spk is not None else dict.fromkeys(PROSODY_KEYS)
         txt = self.text(self.triggers.strip(text) or text)
-        ctx_self, ctx_table = self._context(user_id, started_at)
+        ctx_self, ctx_table = self._context(session_id, user_id, started_at)
 
         # 1. Explicit: a trigger phrase, or a continuation of the previous triggered utterance.
+        key = (session_id, user_id)
         label = self.triggers.detect(text)
         if label is None:
-            carried = self.mode.get(user_id)
+            carried = self.mode.get(key)
             if carried and started_at - carried[1] <= MODE_CONTINUE_SEC:
                 label = carried[0]
         if label:
-            self.mode[user_id] = (label, ended_at)
+            self.mode[key] = (label, ended_at)
         else:
-            self.mode.pop(user_id, None)
+            self.mode.pop(key, None)
 
-        # 2. Learned voice.
+        # 2. Learned voice, this campaign's.
         vm = self.voices.get(user_id)
         shift = vm.shift(spk, pros) if (vm and spk is not None) else None
-        is_voice, _, voice_name = vm.predict(spk, pros) if (vm and spk is not None) else (False, None, None)
-        if voice_name == self.cues.character_of.get(user_id):
+        is_voice, _, voice_name = vm.predict(spk, pros, cid) if (vm and spk is not None) else (False, None, None)
+        if voice_name and voice_name == camp.character_of.get(user_id):
             voice_name = None  # their own character's voice: the line already carries that name
 
         # 3. Learned intent (only shown when no explicit trigger).
-        pred, conf = self.intent.predict(txt, shift, ctx_self, ctx_table, user_id)
+        intent = self.intents.setdefault(cid, IntentModel())
+        pred, conf = intent.predict(txt, shift, ctx_self, ctx_table, user_id)
         tag, source = (label, "trigger") if label else (pred, "model" if pred else None)
 
-        cue = None if label else self.cues.detect(text, user_id)
+        cue = None if label else camp.cues.detect(text, user_id)
         if label:
             train = (label, "trigger", 1.0)
         elif cue and not is_voice:
@@ -912,25 +1222,24 @@ class Learner:
             train = (None, None, None)
 
         utterance_id = self.store.insert(
-            session_id=session_id, user_id=user_id, started_at=started_at, duration=duration, text=text,
-            spk=_blob(spk), txt=_blob(txt), **pros, voice_shift=shift, ctx_self=ctx_self, ctx_table=ctx_table,
-            label=train[0], label_source=train[1], label_weight=train[2],
+            campaign_id=cid, session_id=session_id, user_id=user_id, started_at=started_at, duration=duration,
+            text=text, spk=_blob(spk), txt=_blob(txt), **pros, voice_shift=shift, ctx_self=ctx_self,
+            ctx_table=ctx_table, label=train[0], label_source=train[1], label_weight=train[2],
             tag_intent=tag, tag_source=source, tag_voice=int(is_voice),
         )
         if tag:
-            self.recent.append((ended_at, user_id, tag))
+            self.recent[session_id].append((ended_at, user_id, tag))
 
         if label:
-            self.new_labels += 1
-            if self.new_labels >= RETRAIN_EVERY:
-                self.intent.train(self.store.labelled())
-                self.new_labels = 0
+            self.new_labels[cid] += 1
+            if self.new_labels[cid] >= RETRAIN_EVERY:
+                self._train_intent(cid)
         if spk is not None:
             self.new_voiced[user_id] += 1
             if self.new_voiced[user_id] >= RECLUSTER_EVERY:
                 self._recluster(user_id)
 
-        return {
+        out = {
             "utterance_id": utterance_id,
             "intent": tag,
             "intent_source": source,
@@ -938,6 +1247,11 @@ class Learner:
             "voice": bool(is_voice),
             "voice_name": voice_name,
         }
+        if user_id in camp.players and camp.retired.get(user_id) and not camp.character_of.get(user_id):
+            back = comeback(self.store, camp, user_id)
+            if back:
+                out["character_back"] = back
+        return out
 
     def link(self, utterance_id: int, message_id: str) -> None:
         self.store.db.execute("UPDATE utterances SET message_id = ? WHERE id = ?", (message_id, utterance_id))
@@ -946,20 +1260,47 @@ class Learner:
         """A 🎭/💬 reaction: the strongest label. Last reaction wins."""
         if label not in ("ic", "ooc"):
             return False
-        cur = self.store.db.execute(
-            "UPDATE utterances SET label = ?, label_source = 'reaction', label_weight = 1.0 "
-            "WHERE message_id = ? AND (SELECT COUNT(*) FROM utterances WHERE message_id = ?) = 1",
-            (label, message_id, message_id),
+        rows = self.store.db.execute("SELECT id, campaign_id FROM utterances WHERE message_id = ?", (message_id,)).fetchall()
+        if len(rows) != 1:
+            return False
+        self.store.db.execute(
+            "UPDATE utterances SET label = ?, label_source = 'reaction', label_weight = 1.0 WHERE id = ?",
+            (label, rows[0]["id"]),
         )
-        if cur.rowcount:
-            self.new_labels += 1
-            if self.new_labels >= RETRAIN_EVERY:
-                self.intent.train(self.store.labelled())
-                self.new_labels = 0
-        return cur.rowcount > 0
+        cid = rows[0]["campaign_id"]
+        self.new_labels[cid] += 1
+        if self.new_labels[cid] >= RETRAIN_EVERY:
+            self._train_intent(cid)
+        return True
 
-    def status(self) -> dict:
+    def voices_of(self, cid: int, user_id: str) -> list[dict]:
+        """A person's recurring voices in a campaign, for the panel's Voices screen."""
+        vm = self.voices.get(user_id)
+        cv = vm.by_campaign.get(cid) if vm else None
+        if cv is None:
+            return []
+        return [
+            {"voice_id": vid, "name": name, "name_source": source, "lines": lines, "sessions": sessions}
+            for vid, name, source, lines, sessions in zip(cv.ids, cv.names, cv.sources, cv.lines, cv.sessions)
+            if vid is not None
+        ]
+
+    def rename_voice(self, voice_id: int, name: str | None, campaign_id: int, user_id: str) -> bool:
+        """Renames one of `user_id`'s voices in `campaign_id` (refused for anyone else's)."""
+        row = self.store.voice(voice_id)
+        if row is None or row["campaign_id"] != campaign_id or row["user_id"] != user_id:
+            return False
+        name = (name or "").strip() or None
+        self.store.rename_voice(voice_id, name)
+        vm = self.voices.get(row["user_id"])
+        if vm:
+            vm.rename(voice_id, name)
+        return True
+
+    def status(self, cid: int) -> dict:
+        camp = self.campaign(cid)
+        intent = self.intents.get(cid)
         return {
-            "intent": self.intent.status,
-            "voices": {u: v.status + v.names_note for u, v in self.voices.items()},
+            "intent": intent.status if intent else "not trained yet",
+            "voices": {u: self.voices[u].campaign_status(cid) for u in camp.members if u in self.voices},
         }

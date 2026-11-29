@@ -5,9 +5,15 @@ stdin and writes one JSON line per result on stdout. Everything else (logs,
 library chatter) goes to stderr so it can't corrupt the protocol.
 
 Frame:  u32le header_len | header JSON | u32le pcm_len | pcm (s16le)
-Header: {"id": int, "sample_rate": 48000, "channels": 2, "prompt": str}
-Reply:  {"type": "result", "id": ..., "text": ..., "seconds": ...}
+Header: {"id": int, "sample_rate": 48000, "channels": 2, "prompt": str,
+         "user_id", "campaign_id", "session_id", "started_at", "ended_at",
+         "retain": bool (false for a guest: transcribed only, nothing stored)}
+Reply:  {"type": "result", "id": ..., "text": ..., "seconds": ..., [learning fields],
+         "character_back"?: a returning player's old character, heard back}
         {"type": "error", "id": ..., "message": ...}
+Control requests have a "type" and no audio (see handle_control): campaign,
+drop_campaign, session_start, session_end, retrain, link, label, status,
+voices, rename_voice. Each gets {"type": "ack", "id": ..., ...}.
 On startup, once the model is loaded: {"type": "ready", "model": ..., ...}
 
 Run with --selftest to load the model, transcribe a second of silence, and exit.
@@ -306,15 +312,35 @@ def load_learner():
         return None, f"failed to start: {exc}"
 
 
+CONTROL_TYPES = (
+    "campaign", "drop_campaign", "session_start", "session_end", "retrain", "link", "label", "status", "voices",
+    "rename_voice",
+)
+
+
 def handle_control(learner, header: dict) -> dict:
     kind = header.get("type")
+    if kind not in CONTROL_TYPES:
+        raise ValueError(f"unknown request type {kind!r}")
     if learner is None:
         return {"learning": False}
+    if kind == "campaign":
+        learner.set_campaign(header)
+        return {}
+    if kind == "drop_campaign":
+        learner.drop_campaign(int(header["campaign_id"]))
+        return {}
     if kind == "session_start":
-        learner.session(int(header["session_id"]))
+        learner.session(int(header["session_id"]), int(header["campaign_id"]))
         return {}
     if kind == "session_end":
-        learner.session(int(header["session_id"]), ended=True)
+        learner.session(
+            int(header["session_id"]), int(header["campaign_id"]), ended=True,
+            retrain_now=bool(header.get("retrain_now", True)),
+        )
+        return {}
+    if kind == "retrain":
+        learner.retrain([int(c) for c in header["campaign_ids"]] if header.get("campaign_ids") else None)
         return {}
     if kind == "link":
         learner.link(int(header["utterance_id"]), str(header["message_id"]))
@@ -322,8 +348,15 @@ def handle_control(learner, header: dict) -> dict:
     if kind == "label":
         return {"updated": learner.label_message(str(header["message_id"]), str(header["label"]))}
     if kind == "status":
-        return learner.status()
-    raise ValueError(f"unknown request type {kind!r}")
+        return learner.status(int(header["campaign_id"]))
+    if kind == "voices":
+        return {"voices": learner.voices_of(int(header["campaign_id"]), str(header["user_id"]))}
+    # rename_voice
+    return {
+        "updated": learner.rename_voice(
+            int(header["voice_id"]), header.get("name"), int(header["campaign_id"]), str(header["user_id"])
+        )
+    }
 
 
 def serve(model: WhisperModel, learner, learner_error: str | None) -> None:
@@ -357,13 +390,15 @@ def serve(model: WhisperModel, learner, learner_error: str | None) -> None:
             text = transcribe(model, audio, header.get("prompt", ""))
             whisper_s = time.perf_counter() - started
             reply = {"type": "result", "id": req_id, "text": text}
-            if text and learner is not None and header.get("user_id"):
+            # Guests (retain false) are only transcribed: nothing stored, nothing learned.
+            if text and learner is not None and header.get("user_id") and header.get("retain"):
                 try:
                     reply.update(
                         learner.process(
                             audio=audio,
                             text=text,
                             user_id=str(header["user_id"]),
+                            campaign_id=int(header["campaign_id"]),
                             session_id=int(header["session_id"]),
                             started_at=float(header["started_at"]) / 1000.0,
                             ended_at=float(header["ended_at"]) / 1000.0,

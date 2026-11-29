@@ -6,31 +6,51 @@ import {
 import { escapeMarkdown, ThreadAutoArchiveDuration } from 'discord.js';
 import { UserCapture } from './userCapture.js';
 import { ChannelPoster } from './poster.js';
+import { buildPrompt, PROMPT_CONTEXT_CHARS, speakerLabel } from './names.js';
+import { threadName } from './schedule.js';
 import { log } from './log.js';
 
 const TICK_MS = 100;
-const PROMPT_CONTEXT_CHARS = 200;
+let lastSessionId = 0;
 
 /**
- * One recording session: the bot sits in a voice channel, captures every
- * speaker separately, and posts "**Name:** text" lines to the scribe channel
- * (or a per-session thread under a header message).
+ * One recording session of one campaign: the bot sits in the campaign's voice
+ * channel, captures every speaker separately, and posts "**Name:** text" lines
+ * to a "Session YYYY-MM-DD" thread in the campaign's scribe channel.
+ *
+ *   occurrence: the slot occurrence it belongs to ({ start, end }), or null
+ *               for a manual session outside the campaign's slots
+ *   manual:     started with /cuckoo start (outside the scheduler)
+ *   onCharacterBack(userId, name): the worker heard a returning player's old
+ *               character; resolves true if it was restored
+ *   retrainNow(): whether the worker may retrain right after this session
  */
 export class ScribeSession {
-  constructor({ guild, voiceChannel, scribeChannel, transcriber, config, onEnded }) {
+  constructor({
+    guild, voiceChannel, scribeChannel, transcriber, config, db, campaignId, occurrence = null, manual = false,
+    onEnded, onCharacterBack, retrainNow,
+  }) {
     this.guild = guild;
     this.voiceChannel = voiceChannel;
     this.scribeChannel = scribeChannel;
     this.transcriber = transcriber;
     this.config = config;
+    this.db = db;
+    this.campaignId = campaignId;
+    this.occurrence = occurrence;
+    this.manual = manual;
     this.onEnded = onEnded;
+    this.onCharacterBack = onCharacterBack;
+    this.retrainNow = retrainNow;
 
     this.connection = null;
     this.captures = new Map(); // userId -> UserCapture
     this.ignored = new Set(); // bot accounts heard in voice: never captured
     this.checking = new Set(); // userIds being looked up
-    this.names = new Map(); // userId -> Promise<string>
-    this.lastText = new Map(); // userId -> recent text, used as Whisper context
+    this.names = new Map(); // userId -> Promise<string>, Discord display names
+    this.speakers = new Set(); // userIds heard, for the footer
+    this.lastText = new Map(); // userId -> recent text, used as Whisper context (kept people only)
+    this.campaignCache = null;
     this.postChain = Promise.resolve();
     this.poster = null;
     this.target = null;
@@ -45,8 +65,9 @@ export class ScribeSession {
   async start() {
     // Open the transcript thread before joining voice, so a permission problem
     // never leaves the bot sitting in voice without recording.
-    const { thread, resumed } = await this.#openDayThread();
+    const { thread, resumed } = await this.#openThread();
     this.target = thread;
+    this.#checkNotStopped(null);
 
     const connection = joinVoiceChannel({
       channelId: this.voiceChannel.id,
@@ -63,9 +84,11 @@ export class ScribeSession {
       connection.destroy();
       throw new Error(`could not connect to voice channel ${this.voiceChannel.name}: ${err.message}`);
     }
+    this.#checkNotStopped(connection);
 
     this.startedAt = Date.now();
-    this.sessionId = this.startedAt; // shared with the worker's learning store
+    // Shared with the worker's learning store; unique even if two servers start in the same millisecond.
+    this.sessionId = lastSessionId = Math.max(this.startedAt, lastSessionId + 1);
     const unix = Math.floor(this.startedAt / 1000);
     try {
       await thread.send({
@@ -79,8 +102,15 @@ export class ScribeSession {
       connection.destroy();
       throw err;
     }
-    this.transcriber.request({ type: 'session_start', session_id: this.sessionId }).catch(() => {});
+    this.#checkNotStopped(connection);
+    this.transcriber
+      .request({ type: 'session_start', session_id: this.sessionId, campaign_id: this.campaignId })
+      .catch(() => {});
     this.poster = new ChannelPoster(thread, {
+      onLost: (reason) => {
+        this.dropped = true;
+        this.stop(reason);
+      },
       onSent: (messageId, utteranceIds) => {
         // Only single-line messages are linked, so a reaction always means one line.
         if (utteranceIds.length !== 1) return;
@@ -123,6 +153,7 @@ export class ScribeSession {
           entersState(connection, VoiceConnectionStatus.Connecting, 5_000),
         ]);
       } catch {
+        this.dropped = true; // not asked for: the scheduler waits a while before rejoining
         this.stop('voice connection lost');
       }
     });
@@ -132,24 +163,54 @@ export class ScribeSession {
       for (const capture of this.captures.values()) capture.destroy();
       this.captures.clear();
     });
-    connection.on(VoiceConnectionStatus.Destroyed, () => this.stop('disconnected from voice'));
+    connection.on(VoiceConnectionStatus.Destroyed, () => {
+      if (this.ended) return; // stop() itself destroys it: not a second stop
+      this.dropped = true;
+      this.stop('disconnected from voice');
+    });
 
-    log.info(`session started in #${this.voiceChannel.name}`);
+    log.info(`session started: ${this.campaign.name} in #${this.voiceChannel.name}${this.manual ? ' (manual)' : ''}`);
+  }
+
+  /** Stopped (e.g. /cuckoo stop) while still joining: leave voice instead of carrying on. */
+  #checkNotStopped(connection) {
+    if (!this.ended) return;
+    if (connection && connection.state.status !== VoiceConnectionStatus.Destroyed) connection.destroy();
+    throw new Error('stopped while joining');
+  }
+
+  /** The campaign as it is now (it can be edited mid-session); the last known copy if it was deleted. */
+  get campaign() {
+    const c = this.db.campaign(this.campaignId);
+    if (c) this.campaignCache = c;
+    return this.campaignCache;
   }
 
   /**
-   * Finds today's "Session YYYY-MM-DD" thread in the scribe channel (date in
-   * SCRIBE_TIMEZONE), reopening it if Discord has archived it, or creates it.
-   * Leaving and rejoining on the same day continues in the same thread.
+   * The thread for this session: the one this slot occurrence already used
+   * (after the channel emptied, or a restart), else the "Session YYYY-MM-DD"
+   * thread of that date (the occurrence's start, or today, in the instance
+   * zone), reopened if Discord archived it, else a new one.
    */
-  async #openDayThread() {
-    const day = new Intl.DateTimeFormat('en-CA', {
-      timeZone: this.config.timezone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(new Date()); // en-CA formats as YYYY-MM-DD
-    const name = `Session ${day}`;
+  async #openThread() {
+    const occ = this.occurrence;
+    const threads = this.scribeChannel.threads;
+    if (occ) {
+      const id = this.db.occurrenceThread(this.campaignId, occ.start);
+      const known = id && (await threads.fetch(id).catch(() => null));
+      if (known && known.parentId === this.scribeChannel.id && !known.locked) {
+        if (known.archived) await known.setArchived(false, 'Cuckoo session resumed').catch(() => {});
+        log.info(`continuing in this slot's thread "${known.name}"`);
+        return { thread: known, resumed: true };
+      }
+    }
+    const result = await this.#dayThread(threadName(occ ? occ.start : Date.now(), this.config.timezone));
+    if (occ) this.db.setOccurrenceThread(this.campaignId, occ.start, result.thread.id);
+    return result;
+  }
+
+  /** Finds the scribe channel's thread called `name`, reopening it if archived, or creates it. */
+  async #dayThread(name) {
     const threads = this.scribeChannel.threads;
     const usable = (t) => t.parentId === this.scribeChannel.id && t.name === name && !t.locked;
 
@@ -232,7 +293,8 @@ export class ScribeSession {
       const extra = [s.encrypted && `${s.encrypted} still-encrypted`, s.decodeErrors && `${s.decodeErrors} bad`]
         .filter(Boolean)
         .join(', ');
-      parts.push(`${await this.#displayName(userId)} ${s.packets} pkts/${s.utterances} utt${extra ? ` (${extra})` : ''}`);
+      const { label, retain } = await this.#speaker(userId);
+      parts.push(`${retain ? label : 'guest'} ${s.packets} pkts/${s.utterances} utt${extra ? ` (${extra})` : ''}`);
       capture.stats = { packets: 0, encrypted: 0, decodeErrors: 0, utterances: 0 };
     }
     if (parts.length) log.info(`audio last 60s: ${parts.join('; ')}; transcriber queue ${this.transcriber.queueLength}`);
@@ -240,12 +302,6 @@ export class ScribeSession {
 
   #displayName(userId) {
     if (!this.names.has(userId)) {
-      const mapped = this.config.playerMap.get(userId);
-      if (mapped) {
-        this.names.set(userId, Promise.resolve(mapped));
-        return this.names.get(userId);
-      }
-      // Not the DM or in [players] (e.g. a guest): fall back to their Discord name.
       this.names.set(
         userId,
         this.guild.members
@@ -257,17 +313,33 @@ export class ScribeSession {
     return this.names.get(userId);
   }
 
+  /**
+   * How a speaker shows in this campaign's transcript, worked out per line so
+   * someone added as a player (or given a character) mid-session counts from
+   * their next line: { label, retain }. Guests aren't stored or learned from.
+   */
+  async #speaker(userId) {
+    const display = await this.#displayName(userId);
+    const campaign = this.campaign;
+    return speakerLabel(campaign, userId, display, this.db.isAppointedAdmin(this.guild.id, userId));
+  }
+
   #onUtterance({ userId, pcm, startedAt, endedAt }) {
     const audioSec = ((endedAt - startedAt) / 1000).toFixed(1);
-    const prompt = [this.config.whisperPrompt, this.lastText.get(userId)].filter(Boolean).join(' ');
-    const job = this.transcriber.transcribe(pcm, {
-      prompt,
-      user_id: userId,
-      session_id: this.sessionId,
-      started_at: startedAt,
-      ended_at: endedAt,
-    });
-    const name = this.#displayName(userId);
+    const campaign = this.campaign;
+    const speaker = this.#speaker(userId);
+    const job = speaker.then(({ retain }) =>
+      this.transcriber.transcribe(pcm, {
+        prompt: buildPrompt(campaign, retain ? this.lastText.get(userId) : ''),
+        user_id: userId,
+        campaign_id: this.campaignId,
+        retain,
+        session_id: this.sessionId,
+        started_at: startedAt,
+        ended_at: endedAt,
+      }),
+    );
+    this.speakers.add(userId);
 
     // Chain posts so lines appear in the order utterances ended.
     this.postChain = this.postChain.then(async () => {
@@ -279,13 +351,14 @@ export class ScribeSession {
         return;
       }
       const text = result.text?.trim();
-      const who = await name;
+      const { label: who, retain } = await speaker;
+      const logName = retain ? who : 'guest';
       if (!text) {
-        log.info(`[line] ${who}: ${audioSec}s audio -> (no speech)`);
+        log.info(`[line] ${logName}: ${audioSec}s audio -> (no speech)`);
         return;
       }
       this.utterances++;
-      this.lastText.set(userId, text.slice(-PROMPT_CONTEXT_CHARS));
+      if (retain) this.lastText.set(userId, text.slice(-PROMPT_CONTEXT_CHARS));
       const tags = [
         result.intent && `${result.intent}/${result.intent_source}`,
         result.voice && (result.voice_name ? `voice:${result.voice_name}` : 'voice'),
@@ -293,27 +366,58 @@ export class ScribeSession {
         .filter(Boolean)
         .join(' ');
       log.info(
-        `[line] ${who}: ${audioSec}s audio -> ${text.length} chars in ${result.seconds}s` +
+        `[line] ${logName}: ${audioSec}s audio -> ${text.length} chars in ${result.seconds}s` +
           ` (+${result.learn_seconds ?? 0}s learning)${tags ? ` [${tags}]` : ''}`,
       );
       const icon = (result.intent === 'ic' ? '🎭 ' : result.intent === 'ooc' ? '💬 ' : '') + (result.voice ? '🗣️ ' : '');
       // A learned character voice: who's speaking it first, then the character.
-      const speaker = result.voice_name
+      const label = result.voice_name
         ? `*(${escapeMarkdown(who)})* **${escapeMarkdown(result.voice_name)}:**`
         : `**${escapeMarkdown(who)}:**`;
-      this.poster.add(`${icon}${speaker} ${escapeMarkdown(text)}`, result.utterance_id ?? null);
+      this.poster.add(`${icon}${label} ${escapeMarkdown(text)}`, result.utterance_id ?? null);
+
+      // The table keeps calling a returning player by their old character.
+      if (result.character_back && this.onCharacterBack) {
+        const back = result.character_back;
+        const display = await this.#displayName(userId);
+        const restored = await Promise.resolve()
+          .then(() => this.onCharacterBack(userId, back))
+          .catch(() => false);
+        if (restored) {
+          this.poster.add(
+            `-# ${escapeMarkdown(back)} is back: ${escapeMarkdown(display)}'s lines show as ` +
+              `${escapeMarkdown(back)} from now on. Change it in /cuckoo setup.`,
+            null,
+          );
+        }
+      }
+    }).catch((err) => {
+      // One line going wrong must never hold up the lines after it.
+      log.error('posting a line failed:', err.message);
     });
   }
 
   get speakerCount() {
-    return this.names.size;
+    return this.speakers.size;
   }
 
-  /** Flushes buffered speech, waits for pending transcriptions, posts a footer. */
-  stop(reason = 'stopped') {
-    if (this.endPromise) return this.endPromise;
+  /**
+   * Leaves voice at once, then waits for pending transcriptions (at most
+   * `maxWaitMs`, e.g. on shutdown) and posts a footer. `onVoiceClosed` fires
+   * as soon as the voice connection is gone, so the server can be handed to
+   * the next campaign while this one's last lines are still finishing.
+   */
+  stop(reason = 'stopped', { maxWaitMs = Infinity, onVoiceClosed } = {}) {
+    if (this.endPromise) {
+      onVoiceClosed?.();
+      return this.endPromise;
+    }
     this.ended = true;
-    this.endPromise = (async () => {
+    // Assigned before anything below runs: destroying the connection fires
+    // its listeners synchronously, and they must find this stop in progress.
+    let finish;
+    this.endPromise = new Promise((resolve) => (finish = resolve));
+    const body = async () => {
       clearInterval(this.ticker);
       clearInterval(this.reporter);
       for (const capture of this.captures.values()) capture.destroy();
@@ -321,11 +425,22 @@ export class ScribeSession {
       if (this.connection && this.connection.state.status !== VoiceConnectionStatus.Destroyed) {
         this.connection.destroy();
       }
+      this.voiceClosed = true;
+      onVoiceClosed?.();
 
-      await this.postChain;
+      await (Number.isFinite(maxWaitMs)
+        ? Promise.race([this.postChain, new Promise((r) => setTimeout(r, maxWaitMs))])
+        : this.postChain);
       if (this.sessionId) {
         // Retrains intent + re-clusters voices with this session's data.
-        this.transcriber.request({ type: 'session_end', session_id: this.sessionId }).catch(() => {});
+        this.transcriber
+          .request({
+            type: 'session_end',
+            session_id: this.sessionId,
+            campaign_id: this.campaignId,
+            retrain_now: this.retrainNow ? this.retrainNow(this) : true,
+          })
+          .catch(() => {});
       }
       if (this.poster) {
         await this.poster.close();
@@ -340,8 +455,13 @@ export class ScribeSession {
         }
       }
       log.info(`session ended: ${reason}`);
-      this.onEnded?.(this);
-    })();
+    };
+    body()
+      .catch((err) => log.error('error while ending the session:', err.message))
+      .finally(() => {
+        this.onEnded?.(this);
+        finish();
+      });
     return this.endPromise;
   }
 }

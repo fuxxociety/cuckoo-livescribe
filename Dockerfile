@@ -19,7 +19,7 @@
 #   /data    What the bot has learned, and settings changed from Discord
 
 # --- Node dependencies, with build tools for the native Opus decoder
-FROM node:22-bookworm-slim AS node-deps
+FROM node:24-bookworm-slim AS node-deps
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 make g++ ca-certificates \
  && rm -rf /var/lib/apt/lists/*
@@ -31,7 +31,7 @@ RUN npm install --omit=dev --no-package-lock --no-audit --no-fund \
 # --- CTranslate2's ROCm build (AMD only). Published as a zip of wheels on
 # CTranslate2's GitHub releases, not on PyPI, so it's pinned here by version
 # and checksum. The entrypoint holds CTranslate2 at this version.
-FROM node:22-bookworm-slim AS ct2-rocm
+FROM node:24-bookworm-slim AS ct2-rocm
 ARG CT2_VERSION=4.9.1
 ARG CT2_ROCM_SHA256=283c6800475961a13120f8ad2761a00ebe645aac3c155a6794f6d784b1111593
 RUN apt-get update \
@@ -44,7 +44,7 @@ RUN mkdir /wheels \
  && ls /wheels
 
 # --- Shared runtime
-FROM node:22-bookworm-slim AS base
+FROM node:24-bookworm-slim AS base
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \

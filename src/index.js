@@ -1,23 +1,27 @@
 import {
-  ChannelType,
+  ActionRowBuilder,
   Client,
   Events,
   GatewayIntentBits,
-  Partials,
-  PermissionFlagsBits,
   MessageFlags,
+  Partials,
   SlashCommandBuilder,
+  StringSelectMenuBuilder,
 } from 'discord.js';
 import { Transcriber } from './transcriber.js';
-import { ScribeSession } from './session.js';
+import { Scheduler } from './scheduler.js';
+import { SettingsDb } from './db.js';
+import { canManage, inviteUrl, isAdmin } from './permissions.js';
+import { discordTime, nextOccurrence } from './schedule.js';
+import { Panel } from './panel.js';
 import { log } from './log.js';
-import { formatDays, loadSettings, parseDays, saveSettings, today } from './settings.js';
 
 // Exit codes: 0 = fatal configuration problem, don't restart (docker-compose
 // uses `restart: on-failure`, which only restarts on non-zero exits).
 // Non-zero (crash) = Docker restarts the container.
 let client = null;
 let transcriber = null;
+let scheduler = null;
 
 /**
  * Stop for good on a problem retrying can't fix (exit 0, so Docker doesn't
@@ -28,7 +32,7 @@ async function fatal(headline, ...details) {
   for (const line of details) if (line) log.error(`  ${line}`);
   log.error('  Stopping without retry. Fix it, then start Cuckoo again.');
   try {
-    await stopSession('fatal error');
+    await scheduler?.stopAll('fatal error');
   } catch {}
   transcriber?.stop();
   await client?.destroy().catch(() => {});
@@ -40,6 +44,13 @@ try {
   ({ config } = await import('./config.js'));
 } catch (err) {
   await fatal('Setting missing or invalid', err.message);
+}
+
+let db;
+try {
+  db = new SettingsDb();
+} catch (err) {
+  await fatal("Can't open the settings database", err.message, 'Check that the data folder is writable.');
 }
 
 // Gateway close codes that retrying can never fix.
@@ -54,334 +65,296 @@ client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates, GatewayIntentBits.GuildMessageReactions],
   // Partials let reactions on messages from before a restart still arrive.
   partials: [Partials.Message, Partials.Channel, Partials.Reaction, Partials.User],
+  // Warn after every 500 refused requests in Discord's 10-minute window (it
+  // bans a bot for a while at 10,000).
+  rest: { invalidRequestWarningInterval: 500 },
 });
+// discord.js waits out rate limits by itself; these lines only make them visible.
+client.rest.on('response', (request, response) => {
+  if (response.status !== 429) return;
+  log.warn(
+    `Discord rate limit on ${request.method.toUpperCase()} ${request.route}: retry after ` +
+      `${response.headers.get('retry-after') ?? '?'} s (scope ${response.headers.get('x-ratelimit-scope') ?? '?'})`,
+  );
+});
+client.rest.on('invalidRequestWarning', ({ count, remainingTime }) =>
+  log.warn(`${count} refused Discord requests in the last 10 minutes (window resets in ${Math.round(remainingTime / 1000)} s)`),
+);
+
+// ---------------------------------------------------------------------------
+// The worker learns per campaign, so it's told every campaign's people and
+// names: all of them whenever it (re)starts, before any other request, and
+// each one again after any edit.
+
+function campaignMessage(c) {
+  const personas = {};
+  for (const p of c.personas) (personas[p.ownerId] ??= []).push(p.name);
+  const retired = {};
+  for (const r of c.retired) if (r.kind === 'character') (retired[r.userId] ??= []).push(r.name);
+  return {
+    type: 'campaign',
+    campaign_id: c.id,
+    dm: c.dmUserId,
+    players: c.players.map((p) => p.userId),
+    characters: Object.fromEntries(c.players.filter((p) => p.character).map((p) => [p.userId, p.character])),
+    personas,
+    npcs: c.npcs,
+    prompt: c.prompt,
+    retired,
+    added_at: Object.fromEntries(c.players.map((p) => [p.userId, p.addedAt])),
+  };
+}
+
+/** Tells the worker about a campaign after an edit (or that it's gone). */
+function syncCampaign(id) {
+  const c = db.campaign(id);
+  const msg = c ? campaignMessage(c) : { type: 'drop_campaign', campaign_id: id };
+  transcriber.request(msg).catch((err) => log.warn(`could not update the transcriber about campaign ${id}:`, err.message));
+  scheduler?.changed(id);
+}
+
+transcriber = new Transcriber(config.worker);
+transcriber.on('fatal', () =>
+  fatal('Transcription setting invalid', 'See the "[worker] ERROR:" line above and fix it in cuckoo.ini.'),
+);
+transcriber.on('ready', async () => {
+  try {
+    for (const c of db.campaigns()) await transcriber.request(campaignMessage(c), undefined, { now: true });
+  } catch (err) {
+    log.warn('could not send the campaigns to the transcriber:', err.message);
+    return; // it exited again; the next "ready" retries
+  }
+  transcriber.release();
+  maybeStartScheduler();
+});
+
+let discordReady = false;
+function maybeStartScheduler() {
+  if (discordReady && transcriber.open) scheduler.start();
+}
+
+/** The worker heard a returning player's old character: restore it if it's still theirs to have. */
+function characterBack(campaignId, userId, name) {
+  const restored = db.restoreFromSpeech(campaignId, userId, name);
+  if (!restored) return false;
+  log.info(`campaign ${campaignId}: a returning player's character "${restored.character}" is back`);
+  syncCampaign(campaignId);
+  return true;
+}
+
+scheduler = new Scheduler({ client, db, config, transcriber, onCharacterBack: characterBack });
+const panel = new Panel({ client, db, config, transcriber, scheduler, syncCampaign });
+
+// ---------------------------------------------------------------------------
+// Reactions: 🎭/💬 teach in/out of character; ✅ confirms a scribe channel.
 
 const REACTION_LABELS = { '🎭': 'ic', '💬': 'ooc' };
 
 client.on(Events.MessageReactionAdd, async (reaction, user) => {
   try {
-    const label = REACTION_LABELS[reaction.emoji.name];
-    if (!label || user.bot) return;
+    if (user.bot) return;
+    const emoji = reaction.emoji.name;
+    if (emoji !== '✅' && !REACTION_LABELS[emoji]) return;
     if (reaction.partial) await reaction.fetch();
     const message = reaction.message.partial ? await reaction.message.fetch() : reaction.message;
-    if (message.guildId !== config.guildId || message.author?.id !== client.user.id) return;
-    const reply = await transcriber.request({ type: 'label', message_id: message.id, label });
+    if (message.author?.id !== client.user.id) return;
+
+    if (emoji === '✅') {
+      await panel.confirmScribe(message, user);
+      return;
+    }
+    // A transcript line: in a thread of some campaign's scribe channel.
+    // (discord.js only reports reactions in threads it has cached: the active
+    // ones, which is where live transcripts are.)
+    const channel = message.channel;
+    if (!channel?.isThread() || !db.campaignByScribe(channel.parentId)) return;
+    const reply = await transcriber.request({ type: 'label', message_id: message.id, label: REACTION_LABELS[emoji] });
     log.info(
       reply.updated
-        ? `[label] ${user.username} marked a line ${label}`
-        : `[label] ${user.username} reacted ${reaction.emoji.name} on a message that isn't a single transcript line (ignored)`,
+        ? `[label] a line was marked ${REACTION_LABELS[emoji]}`
+        : `[label] ${emoji} on a message that isn't a single stored transcript line (ignored)`,
     );
   } catch (err) {
-    log.warn('could not record reaction label:', err.message);
+    log.warn('could not handle a reaction:', err.message);
   }
 });
-transcriber = new Transcriber(config.worker);
-transcriber.on('fatal', () =>
-  fatal('Transcription setting invalid', 'See the "[worker] ERROR:" line above and fix it in cuckoo.ini.'),
-);
 
-let session = null;
-let starting = null; // Promise while a session is connecting
-let leaveTimer = null;
-// After a manual /cuckoo stop, don't auto-rejoin until the channel empties.
-let suppressAutoJoin = false;
+// ---------------------------------------------------------------------------
+// Commands, registered per server.
 
-const scribeCommand = new SlashCommandBuilder()
+const command = new SlashCommandBuilder()
   .setName('cuckoo')
-  .setDescription('Live transcription of the voice channel')
-  .addSubcommand((s) =>
-    s
-      .setName('start')
-      .setDescription('Join voice and start transcribing')
-      .addChannelOption((o) =>
-        o
-          .setName('channel')
-          .setDescription('Voice channel (default: yours, or the configured one)')
-          .addChannelTypes(ChannelType.GuildVoice, ChannelType.GuildStageVoice),
-      ),
-  )
-  .addSubcommand((s) => s.setName('stop').setDescription('Stop transcribing and leave voice'))
-  .addSubcommand((s) =>
-    s
-      .setName('sessionday')
-      .setDescription('Set the day(s) Cuckoo auto-joins; /cuckoo start works any day')
-      .addStringOption((o) =>
-        o
-          .setName('days')
-          .setDescription('e.g. "Friday" or "Monday, Thursday"; "none" turns auto-join off. Leave empty to show.')
-          .setMaxLength(100),
-      ),
-  )
-  .addSubcommand((s) => s.setName('status').setDescription('Show recording, transcriber and learning status'));
+  .setDescription('Live D&D transcription')
+  .addSubcommand((s) => s.setName('setup').setDescription('Campaigns, people, names, channels and session times'))
+  .addSubcommand((s) => s.setName('start').setDescription("Start the campaign whose voice channel you're in"))
+  .addSubcommand((s) => s.setName('stop').setDescription('Stop transcribing on this server'))
+  .addSubcommand((s) => s.setName('status').setDescription('What Cuckoo is doing, and what it has learned'));
 
-function humansIn(channel) {
-  return channel ? channel.members.filter((m) => !m.user.bot).size : 0;
-}
-
-async function startSession(guild, voiceChannel) {
-  if (session) return session;
-  if (starting) return starting;
-  const scribeChannel = await guild.channels.fetch(config.scribeChannelId);
-  if (!scribeChannel?.isTextBased()) throw new Error('SCRIBE_CHANNEL_ID is not a text channel this bot can see');
-
-  const s = new ScribeSession({
-    guild,
-    voiceChannel,
-    scribeChannel,
-    transcriber,
-    config,
-    onEnded: (ended) => {
-      if (session === ended) session = null;
-    },
-  });
-  starting = s
-    .start()
-    .then(() => {
-      session = s;
-      return s;
-    })
-    .finally(() => {
-      starting = null;
-    });
-  return starting;
-}
-
-async function stopSession(reason) {
-  clearTimeout(leaveTimer);
-  leaveTimer = null;
-  if (starting) await starting.catch(() => {});
-  if (session) await session.stop(reason);
-}
-
-// Auto-join only happens on the session day(s), in SCRIBE_TIMEZONE.
-// /cuckoo start ignores this and joins any day.
-let settings = loadSettings();
-
-function sessionDays() {
-  return settings.sessionDays ?? [];
-}
-
-/** Admin commands: [group] admins, the DM, or anyone with Manage Server. */
-function canAdminister(member) {
-  return (
-    config.admins.has(member.id) ||
-    member.id === config.dmId ||
-    member.permissions.has(PermissionFlagsBits.ManageGuild)
-  );
-}
-
-function isSessionDay() {
-  return sessionDays().includes(today(config.timezone));
-}
-
-async function evaluateAutoJoin(guild) {
-  if (session) {
-    if (humansIn(session.voiceChannel) === 0) {
-      if (!leaveTimer) {
-        leaveTimer = setTimeout(() => {
-          leaveTimer = null;
-          if (session && humansIn(session.voiceChannel) === 0) stopSession('voice channel empty');
-        }, config.autoLeaveGraceSec * 1000);
-      }
-    } else if (leaveTimer) {
-      clearTimeout(leaveTimer);
-      leaveTimer = null;
-    }
-    return;
-  }
-
-  const watched = guild.channels.cache.get(config.voiceChannelId);
-  const humans = humansIn(watched);
-  if (humans === 0) suppressAutoJoin = false;
-  if (!config.autoJoin || suppressAutoJoin || starting || !isSessionDay()) return;
-  if (humans >= config.autoJoinMinUsers) {
-    log.info(`auto-joining: ${humans} people in #${watched.name}`);
-    try {
-      await startSession(guild, watched);
-    } catch (err) {
-      log.error('auto-join failed:', err.message);
-      suppressAutoJoin = true; // avoid a retry loop; clears when the channel empties
-    }
+async function registerCommands(guild) {
+  try {
+    await guild.commands.set([command.toJSON()]);
+    log.info(`registered /cuckoo in ${guild.name}`);
+  } catch (err) {
+    log.error(`can't register /cuckoo in ${guild.name}: ${err.message}. Re-invite: ${inviteUrl(client.application.id)}`);
   }
 }
-
-const inviteUrl = (appId) =>
-  `https://discord.com/oauth2/authorize?client_id=${appId}&scope=bot+applications.commands&permissions=309238762496`;
 
 client.once(Events.ClientReady, async (c) => {
-  log.info(`logged in as ${c.user.tag}`);
-
-  // Misconfigured IDs or a missing invite can't be fixed by retrying: halt.
-  let guild;
-  try {
-    guild = await c.guilds.fetch(config.guildId);
-  } catch (err) {
-    if (err.code === 10004 || err.code === 50001) {
-      await fatal(
-        'Bot not in the server',
-        `GUILD_ID ${config.guildId}: ${err.message}.`,
-        `Check GUILD_ID, or invite the bot: ${inviteUrl(c.application.id)}`,
-      );
-    }
-    throw err;
-  }
-
-  for (const [name, id, wantVoice] of [
-    ['VOICE_CHANNEL_ID', config.voiceChannelId, true],
-    ['SCRIBE_CHANNEL_ID', config.scribeChannelId, false],
-  ]) {
-    let channel;
-    try {
-      channel = await guild.channels.fetch(id);
-    } catch (err) {
-      if (err.code === 10003 || err.code === 50001) {
-        await fatal(
-          'Channel not found',
-          `${name} ${id}: ${err.message}.`,
-          "Check the ID, and that the bot's role can view that channel.",
-        );
-      }
-      throw err;
-    }
-    if (wantVoice && !channel.isVoiceBased()) {
-      await fatal('Wrong channel type', `${name} ${id} (#${channel.name}) is not a voice channel.`);
-    }
-    if (!wantVoice && (!channel.isTextBased() || channel.isVoiceBased())) {
-      await fatal('Wrong channel type', `${name} ${id} (#${channel.name}) is not a text channel.`);
-    }
-  }
-
-  try {
-    await guild.commands.set([scribeCommand.toJSON()]);
-  } catch (err) {
-    if (err.code === 50001) {
-      await fatal(
-        "Can't register /cuckoo",
-        `Re-invite with the applications.commands scope: ${inviteUrl(c.application.id)}`,
-      );
-    }
-    throw err;
-  }
-  log.info(`registered /cuckoo in ${guild.name}`);
-  log.info(
-    `auto-join: ${config.autoJoin ? formatDays(sessionDays()) : 'off'}` +
-      ` (today is ${today(config.timezone)} in ${config.timezone})`,
-  );
-  await evaluateAutoJoin(guild);
-  // The session day can begin while people are already in voice (no voice
-  // event fires then), so re-check every minute.
-  setInterval(() => evaluateAutoJoin(guild).catch((err) => log.error('auto-join check failed:', err.message)), 60_000);
+  log.info(`logged in as ${c.user.tag}; invite link: ${inviteUrl(c.application.id)}`);
+  const guilds = [...c.guilds.cache.values()];
+  if (!guilds.length) log.info('not in any server yet: invite the bot with the link above, then run /cuckoo setup there.');
+  // In the background: Discord rate-limits command registration (e.g. after a
+  // quick restart), and waiting for it must not hold up the scheduler.
+  Promise.all(guilds.map((guild) => registerCommands(guild))).catch(() => {});
+  discordReady = true;
+  maybeStartScheduler();
 });
 
-client.on(Events.VoiceStateUpdate, (oldState, newState) => {
-  const guild = newState.guild ?? oldState.guild;
-  if (guild.id !== config.guildId) return;
-  evaluateAutoJoin(guild).catch((err) => log.error('auto-join check failed:', err.message));
+client.on(Events.GuildCreate, (guild) => {
+  log.info(`joined ${guild.name}`);
+  registerCommands(guild);
+  scheduler.tick();
 });
+
+client.on(Events.VoiceStateUpdate, () => scheduler.tick());
+
+// A deleted channel is forgotten, so the panel shows it as missing.
+client.on(Events.ChannelDelete, (channel) => {
+  for (const c of db.campaigns(channel.guildId)) {
+    if (c.voiceChannelId === channel.id) db.setVoiceChannel(c.id, null);
+    if (c.scribeChannelId === channel.id) db.clearScribe(c.id);
+    if (c.pending?.channelId === channel.id) db.clearPendingScribe(c.id);
+  }
+});
+
+const ephemeral = (content, extra = {}) => ({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] }, ...extra });
 
 client.on(Events.InteractionCreate, async (interaction) => {
-  if (!interaction.isChatInputCommand() || interaction.commandName !== 'cuckoo') return;
-  if (interaction.guildId !== config.guildId) {
-    await interaction.reply({ content: 'Cuckoo is configured for a different server.', flags: MessageFlags.Ephemeral });
-    return;
-  }
-  const sub = interaction.options.getSubcommand();
+  // Servers only, and only once discord.js has the server cached (guild, member permissions, the bot's member).
+  if (!interaction.inCachedGuild()) return;
   try {
-    if (sub === 'start') {
-      if (session) {
-        await interaction.reply({ content: `Already transcribing <#${session.voiceChannel.id}>.`, flags: MessageFlags.Ephemeral });
-        return;
-      }
-      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      const member = await interaction.guild.members.fetch(interaction.user.id);
-      const voiceChannel =
-        interaction.options.getChannel('channel') ??
-        member.voice.channel ??
-        (await interaction.guild.channels.fetch(config.voiceChannelId));
-      suppressAutoJoin = false;
-      await startSession(interaction.guild, voiceChannel);
-      const note = transcriber.state === 'ready' ? '' : ' (transcriber is still loading; speech is queued meanwhile)';
-      await interaction.editReply(`Transcribing <#${voiceChannel.id}> into <#${config.scribeChannelId}>${note}.`);
-    } else if (sub === 'stop') {
-      if (!session && !starting) {
-        await interaction.reply({ content: 'Not transcribing right now.', flags: MessageFlags.Ephemeral });
-        return;
-      }
-      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      suppressAutoJoin = true;
-      await stopSession(`stopped by ${interaction.member?.displayName ?? interaction.user.username}`);
-      await interaction.editReply('Stopped. Auto-join stays off until the voice channel empties.');
-    } else if (sub === 'sessionday') {
-      const input = interaction.options.getString('days');
-      if (input === null) {
-        await interaction.reply({
-          content: `Auto-join days: **${formatDays(sessionDays())}**. Today is ${today(config.timezone)}.`,
-          flags: MessageFlags.Ephemeral,
-        });
-        return;
-      }
-      const member = await interaction.guild.members.fetch(interaction.user.id);
-      if (!canAdminister(member)) {
-        await interaction.reply({
-          content: 'Only bot admins, the DM, or someone with Manage Server can change the session day.',
-          flags: MessageFlags.Ephemeral,
-        });
-        return;
-      }
-      let days;
-      try {
-        days = parseDays(input);
-      } catch (err) {
-        await interaction.reply({ content: `${err.message}. Try "Friday" or "Monday, Thursday".`, flags: MessageFlags.Ephemeral });
-        return;
-      }
-      settings = { ...settings, sessionDays: days };
-      saveSettings(settings);
-      log.info(`session day set to ${formatDays(days)} by ${interaction.user.username}`);
-      await interaction.reply(
-        days.length
-          ? `Cuckoo will auto-join on **${formatDays(days)}** (${config.timezone}) when ${config.autoJoinMinUsers}+ people are in <#${config.voiceChannelId}>. \`/cuckoo start\` still works any day.`
-          : 'Auto-join is off. `/cuckoo start` still works any day.',
-      );
-      evaluateAutoJoin(interaction.guild).catch(() => {});
-    } else if (sub === 'status') {
-      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      const w = transcriber.info;
-      const lines = [
-        session ? `Recording <#${session.voiceChannel.id}>, ${session.utterances} lines so far.` : 'Not recording.',
-        `Transcriber: ${transcriber.state}${w ? ` (${w.model} on ${w.device}, ${w.compute_type})` : ''}, queue ${transcriber.queueLength}.`,
-        `Auto-join: ${config.autoJoin ? `${formatDays(sessionDays())} at ${config.autoJoinMinUsers}+ people` : 'off ([activation] auto_join = false)'}` +
-          `${suppressAutoJoin ? ' (paused after manual stop)' : ''}; today is ${today(config.timezone)}.`,
-      ];
-      try {
-        const learn = await transcriber.request({ type: 'status' });
-        lines.push('', `**In/out of character:** ${learn.intent}`);
-        for (const [userId, status] of Object.entries(learn.voices ?? {})) {
-          const name =
-            config.playerMap.get(userId) ??
-            (await interaction.guild.members.fetch(userId).then((m) => m.displayName).catch(() => userId));
-          lines.push(`**Voice, ${name}:** ${status}`);
-        }
-      } catch (err) {
-        lines.push('', `Learning status unavailable: ${err.message}`);
-      }
-      await interaction.editReply(lines.join('\n').slice(0, 1990));
+    if (interaction.isChatInputCommand() && interaction.commandName === 'cuckoo') {
+      const sub = interaction.options.getSubcommand();
+      if (sub === 'setup') return await panel.open(interaction);
+      if (sub === 'start') return await startCommand(interaction);
+      if (sub === 'stop') return await stopCommand(interaction);
+      if (sub === 'status') return await statusCommand(interaction);
+    }
+    if (interaction.isStringSelectMenu() && interaction.customId === 'ck:start') {
+      const c = db.campaign(Number(interaction.values[0]));
+      return await doStart(interaction, c);
+    }
+    if ((interaction.isMessageComponent() || interaction.isModalSubmit()) && interaction.customId.startsWith('ck:')) {
+      return await panel.handle(interaction);
     }
   } catch (err) {
-    log.error(`/cuckoo ${sub} failed:`, err.message);
-    const content = `Failed: ${err.message}`;
-    if (interaction.deferred || interaction.replied) await interaction.editReply(content).catch(() => {});
-    else await interaction.reply({ content, flags: MessageFlags.Ephemeral }).catch(() => {});
+    log.error(`interaction ${interaction.customId ?? interaction.commandName} failed:`, err.message);
+    const content = `Something went wrong: ${err.message}`;
+    if (interaction.deferred || interaction.replied) await interaction.followUp(ephemeral(content)).catch(() => {});
+    else await interaction.reply(ephemeral(content)).catch(() => {});
   }
 });
+
+async function startCommand(interaction) {
+  const member = await interaction.guild.members.fetch(interaction.user.id);
+  const startable = db.campaigns(interaction.guildId).filter((c) => canManage(member, c, db));
+  const here = startable.filter((c) => c.voiceChannelId && c.voiceChannelId === member.voice.channelId);
+  if (!here.length) {
+    const list = startable.length
+      ? startable.map((c) => `- **${c.name}**: ${c.voiceChannelId ? `<#${c.voiceChannelId}>` : 'no voice channel yet'}`).join('\n')
+      : 'There are none you can start: the DM and admins start campaigns.';
+    return interaction.reply(ephemeral(`Join the campaign's voice channel first.\n${list}`.slice(0, 1990)));
+  }
+  if (here.length === 1) return doStart(interaction, here[0]);
+  const menu = new StringSelectMenuBuilder()
+    .setCustomId('ck:start')
+    .setPlaceholder('Which campaign?')
+    .addOptions(here.slice(0, 25).map((c) => ({ label: c.name, value: String(c.id) })));
+  return interaction.reply(
+    ephemeral('Several campaigns use this voice channel.', { components: [new ActionRowBuilder().addComponents(menu)] }),
+  );
+}
+
+async function doStart(interaction, c) {
+  const member = await interaction.guild.members.fetch(interaction.user.id);
+  if (!c || c.guildId !== interaction.guildId || !canManage(member, c, db)) {
+    return interaction.reply(ephemeral('Only that campaign\'s DM or an admin can start it.'));
+  }
+  // From the "Which campaign?" dropdown: update that message, so the dropdown goes away.
+  if (interaction.isMessageComponent()) await interaction.deferUpdate();
+  else await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const result = await scheduler.startManual(interaction.guild, c);
+  const note = result.ok && transcriber.state !== 'ready' ? ' The transcriber is still loading; speech is held meanwhile.' : '';
+  await interaction.editReply({ content: result.message + note, components: [], allowedMentions: { parse: [] } });
+}
+
+async function stopCommand(interaction) {
+  const s = scheduler.live(interaction.guildId);
+  if (!s) return interaction.reply(ephemeral('Not transcribing on this server.'));
+  const member = await interaction.guild.members.fetch(interaction.user.id);
+  const c = db.campaign(s.campaignId);
+  // Anyone in that voice channel may stop it (a privacy escape); so may its DM and admins.
+  const allowed = member.voice.channelId === s.voiceChannel.id || (c && canManage(member, c, db)) || isAdmin(member, db);
+  if (!allowed) return interaction.reply(ephemeral(`Only people in <#${s.voiceChannel.id}>, its DM or an admin can stop it.`));
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  await scheduler.stopCommand(interaction.guildId, member.displayName);
+  await interaction.editReply(
+    `Stopped. Cuckoo won't rejoin ${c ? `"${c.name}"` : 'it'} until ${s.occurrence ? 'this slot ends or ' : ''}the voice channel empties.`,
+  );
+}
+
+async function statusCommand(interaction) {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const member = await interaction.guild.members.fetch(interaction.user.id);
+  const w = transcriber.info;
+  const lines = [
+    `Transcriber: ${transcriber.state}${w ? ` (${w.model} on ${w.device}, ${w.compute_type})` : ''}, queue ${transcriber.queueLength}.`,
+  ];
+  const s = scheduler.live(interaction.guildId);
+  const now = Date.now();
+  let campaigns;
+  if (s) {
+    const c = db.campaign(s.campaignId);
+    lines.unshift(
+      `Recording **${c?.name ?? 'a deleted campaign'}** in <#${s.voiceChannel.id}>, ${s.utterances} lines so far` +
+        `${s.manual ? ' (started by hand)' : s.occurrence ? `; slot ends ${discordTime(s.occurrence.end, 't')}` : ''}.`,
+    );
+    campaigns = c ? [c] : [];
+  } else {
+    lines.unshift('Not recording on this server.');
+    campaigns = db
+      .campaigns(interaction.guildId)
+      .filter((c) => c.dmUserId === member.id || c.players.some((p) => p.userId === member.id) || isAdmin(member, db));
+  }
+  for (const c of campaigns) {
+    const next = nextOccurrence(c.slots, now);
+    lines.push('', `**${c.name}**: next session ${next ? discordTime(next.start, 'F') : 'not scheduled'}`);
+    if (!canManage(member, c, db)) continue; // learning details: the DM and admins
+    try {
+      const learn = await transcriber.request({ type: 'status', campaign_id: c.id });
+      lines.push(`In/out of character: ${learn.intent}`);
+      for (const [userId, status] of Object.entries(learn.voices ?? {})) {
+        const label = c.dmUserId === userId ? 'DM' : (c.players.find((p) => p.userId === userId)?.character ?? (await panel.displayName(interaction.guild, userId)));
+        lines.push(`Voice, ${label}: ${status}`);
+      }
+    } catch (err) {
+      lines.push(`Learning status unavailable: ${err.message}`);
+    }
+  }
+  await interaction.editReply({ content: lines.join('\n').slice(0, 1990), allowedMentions: { parse: [] } });
+}
+
+// ---------------------------------------------------------------------------
+// Shutdown and login
 
 let shuttingDown = false;
 async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   log.info(`${signal} received, shutting down`);
-  await stopSession('bot shutting down').catch((err) => log.error(err.message));
+  await scheduler.stopAll('bot restarting').catch((err) => log.error(err.message));
   transcriber.stop();
+  db.close();
   await client.destroy();
   process.exit(0);
 }

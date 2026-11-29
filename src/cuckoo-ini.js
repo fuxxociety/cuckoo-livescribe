@@ -14,24 +14,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const PLAYERS = 'GROUP_PLAYERS';
-
 export const SCHEMA = {
+  // Servers, channels, people and session times are set in Discord with
+  // /cuckoo setup and kept in data/settings.db, not here.
   discord: {
     token: 'DISCORD_TOKEN',
-    server: 'GUILD_ID',
-    voice_channel: 'VOICE_CHANNEL_ID',
-    scribe_channel: 'SCRIBE_CHANNEL_ID',
   },
-  group: {
-    dm: 'GROUP_DM',
-    admins: 'BOT_ADMINS',
-  },
-  // [players] is free-form: each line is "Discord user ID = character name".
-  // It's handed over as GROUP_PLAYERS, those lines joined with newlines.
-  players: PLAYERS,
   activation: {
-    auto_join: 'AUTO_JOIN',
     min_users: 'AUTO_JOIN_MIN_USERS',
     leave_after_sec: 'AUTO_LEAVE_GRACE_SEC',
     timezone: 'SCRIBE_TIMEZONE',
@@ -47,7 +36,7 @@ export const SCHEMA = {
     compute_type: 'WHISPER_COMPUTE_TYPE',
     language: 'WHISPER_LANGUAGE',
     beam_size: 'WHISPER_BEAM_SIZE',
-    prompt: 'WHISPER_PROMPT',
+    max_sessions: 'MAX_SESSIONS',
     python_exe: 'PYTHON_EXE',
   },
   amd: {
@@ -68,12 +57,11 @@ export const SCHEMA = {
   },
 };
 
-const ENV_TO_SETTING = new Map([
-  [PLAYERS, '[players]'],
-  ...Object.entries(SCHEMA).flatMap(([section, keys]) =>
-    typeof keys === 'string' ? [] : Object.entries(keys).map(([key, env]) => [env, `[${section}] ${key}`]),
+const ENV_TO_SETTING = new Map(
+  Object.entries(SCHEMA).flatMap(([section, keys]) =>
+    Object.entries(keys).map(([key, env]) => [env, `[${section}] ${key}`]),
   ),
-]);
+);
 
 /** "WHISPER_MODEL" -> "[whisper] model", for messages. */
 export function settingName(env) {
@@ -119,14 +107,6 @@ export function parseIni(text, file = 'cuckoo.ini') {
     if (eq < 1) fail(n, `"${trimmed}" isn't "key = value" or a [section]`);
     if (!section) fail(n, `"${trimmed}" comes before any [section]`);
     const key = trimmed.slice(0, eq).trim().toLowerCase();
-    if (SCHEMA[section] === PLAYERS) {
-      const name = trimmed.slice(eq + 1).trim();
-      if (seen.has(`player:${key}`)) fail(n, `player ${key} is listed twice in [players]`);
-      seen.add(`player:${key}`);
-      out[PLAYERS] = out[PLAYERS] ? `${out[PLAYERS]}\n${key} = ${name}` : `${key} = ${name}`;
-      current = null; // a player's name doesn't continue onto the next line
-      return;
-    }
     const env = SCHEMA[section][key];
     if (!env) fail(n, `unknown setting "${key}" in [${section}]; it has: ${Object.keys(SCHEMA[section]).join(', ')}`);
     if (seen.has(env)) fail(n, `[${section}] ${key} is set twice`);

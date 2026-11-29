@@ -1,13 +1,13 @@
 {
   "name": "cuckoo-scribe",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "description": "Discord bot that transcribes a voice channel live, per speaker, into a scribe text channel.",
   "license": "GPL-3.0-or-later",
   "type": "module",
   "main": "src/index.js",
   "engines": {
-    "node": ">=22.12.0"
+    "node": ">=24.15.0"
   },
   "scripts": {
     "start": "node src/index.js",

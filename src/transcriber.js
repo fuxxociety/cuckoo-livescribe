@@ -32,6 +32,18 @@ export class Transcriber extends EventEmitter {
     this.pending = new Map();
     this.nextId = 1;
     this.stopping = false;
+    // Until the bot has described every campaign to a freshly started worker,
+    // requests wait here (speech is held, not lost). See release().
+    this.open = false;
+    this.held = [];
+  }
+
+  /** Lets held and new requests through; called once the campaigns are sent. */
+  release() {
+    this.open = true;
+    const held = this.held;
+    this.held = [];
+    for (const h of held) this.#send(h.fields, h.pcm).then(h.resolve, h.reject);
   }
 
   start() {
@@ -67,6 +79,7 @@ export class Transcriber extends EventEmitter {
       if (this.child !== child) return;
       this.child = null;
       this.state = 'stopped';
+      this.open = false; // the next worker needs the campaigns again first
       for (const { reject } of this.pending.values()) reject(new Error('transcription worker exited'));
       this.pending.clear();
       if (this.stopping) return;
@@ -107,16 +120,29 @@ export class Transcriber extends EventEmitter {
 
   /**
    * @param {Buffer} pcm 48 kHz stereo s16le
-   * @param {{prompt?: string, user_id?: string, session_id?: number, started_at?: number, ended_at?: number}} [meta]
+   * @param {{prompt?: string, user_id?: string, campaign_id?: number, retain?: boolean, session_id?: number,
+   *   started_at?: number, ended_at?: number}} [meta]
    * @returns {Promise<{text: string, seconds: number, utterance_id?: number, intent?: 'ic'|'ooc'|null,
-   *   intent_source?: 'trigger'|'model'|null, voice?: boolean, voice_name?: string|null}>}
+   *   intent_source?: 'trigger'|'model'|null, voice?: boolean, voice_name?: string|null,
+   *   character_back?: string}>}
    */
   transcribe(pcm, meta = {}) {
     return this.request({ type: 'transcribe', sample_rate: 48000, channels: 2, ...meta }, pcm);
   }
 
-  /** Sends a request (control messages have no audio) and resolves with the worker's reply. */
-  request(fields, pcm = Buffer.alloc(0)) {
+  /**
+   * Sends a request (control messages have no audio) and resolves with the
+   * worker's reply. Held until release(), except with `{ now: true }` (the
+   * campaign messages that release() waits for).
+   */
+  request(fields, pcm = Buffer.alloc(0), { now = false } = {}) {
+    if (!this.open && !now) {
+      return new Promise((resolve, reject) => this.held.push({ fields, pcm, resolve, reject }));
+    }
+    return this.#send(fields, pcm);
+  }
+
+  #send(fields, pcm) {
     if (!this.child) return Promise.reject(new Error('transcription worker is not running'));
     const id = this.nextId++;
     const header = Buffer.from(JSON.stringify({ id, ...fields }), 'utf8');
@@ -133,11 +159,13 @@ export class Transcriber extends EventEmitter {
   }
 
   get queueLength() {
-    return this.pending.size;
+    return this.pending.size + this.held.length;
   }
 
   stop() {
     this.stopping = true;
+    for (const h of this.held) h.reject(new Error('transcription worker stopped'));
+    this.held = [];
     if (this.child) this.child.stdin.end();
   }
 }

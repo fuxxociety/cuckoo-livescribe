@@ -5,6 +5,9 @@ const TICK_MS = 300;
 const WINDOW_MS = 5000;
 const MAX_PER_WINDOW = 4; // Discord allows ~5 messages / 5 s per channel; keep one spare
 const BURST = 4; // this many queued lines at once -> pack them into one message
+// Errors that mean the thread can't be posted to any more: Unknown Channel,
+// Missing Access, Missing Permissions, thread archived, thread locked.
+const FATAL_CODES = new Set([10003, 50001, 50013, 50083, 160005]);
 
 /**
  * Posts transcript lines to a thread, normally one line per message so 🎭/💬
@@ -13,9 +16,11 @@ const BURST = 4; // this many queued lines at once -> pack them into one message
  * message. Reactions on packed messages are ignored, not guessed at.
  */
 export class ChannelPoster {
-  constructor(channel, { onSent } = {}) {
+  constructor(channel, { onSent, onLost } = {}) {
     this.channel = channel;
     this.onSent = onSent; // (messageId, utteranceIds[]) => void
+    this.onLost = onLost; // (reason) => void: the thread can't be posted to any more
+    this.lost = false;
     this.queue = []; // { line, utteranceId }
     this.sentAt = [];
     this.busy = false;
@@ -23,6 +28,7 @@ export class ChannelPoster {
   }
 
   add(line, utteranceId = null) {
+    if (this.lost) return;
     const text = line.length > MAX_MESSAGE ? line.slice(0, MAX_MESSAGE - 1) + '…' : line;
     this.queue.push({ line: text, utteranceId });
   }
@@ -65,6 +71,12 @@ export class ChannelPoster {
       if (ids.length) this.onSent?.(message.id, ids);
     } catch (err) {
       log.error('failed to post transcript message:', err.message);
+      // Don't keep sending requests Discord will refuse (they count toward its ban on invalid requests).
+      if (FATAL_CODES.has(err.code) && !this.lost) {
+        this.lost = true;
+        this.queue = [];
+        this.onLost?.(`lost access to the transcript thread: ${err.message}`);
+      }
     }
   }
 
@@ -72,7 +84,7 @@ export class ChannelPoster {
   async close() {
     clearInterval(this.timer);
     while (this.busy) await new Promise((r) => setTimeout(r, 50));
-    while (this.queue.length) {
+    while (this.queue.length && !this.lost) {
       const now = Date.now();
       this.sentAt = this.sentAt.filter((t) => now - t < WINDOW_MS);
       if (this.sentAt.length >= MAX_PER_WINDOW) {
