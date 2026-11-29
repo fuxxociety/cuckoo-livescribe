@@ -95,6 +95,98 @@ class StartupError(Exception):
         self.config = config
 
 
+PROGRESS_EVERY_SEC = 5  # how often download progress is logged while files are arriving
+
+
+def _repo_id() -> str:
+    """The Hugging Face repo faster-whisper downloads MODEL from."""
+    from faster_whisper import utils
+
+    return getattr(utils, "_MODELS", {}).get(MODEL, MODEL)
+
+
+def _dir_bytes(path: str) -> int:
+    total = 0
+    for root, _, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def _repo_bytes(repo_id: str) -> int | None:
+    """Total size of the model's files on Hugging Face, or None if unknown."""
+    try:
+        from huggingface_hub import HfApi
+
+        info = HfApi().model_info(repo_id, files_metadata=True, timeout=10)
+        sizes = [s.size for s in info.siblings or [] if s.size]
+        return sum(sizes) or None
+    except Exception:  # noqa: BLE001  only for the progress message
+        return None
+
+
+def _mb(n: int) -> str:
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.0f} MB"
+
+
+def download_with_progress() -> str:
+    """download_model(MODEL), logging progress while files are arriving. Silent
+    when the model is already cached and only gets an update check."""
+    import threading
+
+    from huggingface_hub import constants
+
+    repo_id = _repo_id()
+    folder = os.path.join(constants.HF_HUB_CACHE, "models--" + repo_id.replace("/", "--"))
+    result: dict = {}
+
+    def run() -> None:
+        try:
+            result["path"] = download_model(MODEL)
+        except BaseException as exc:  # noqa: BLE001  re-raised below
+            result["error"] = exc
+
+    started = time.monotonic()
+    before = _dir_bytes(folder)
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    total = None
+    announced = False
+    while True:
+        thread.join(PROGRESS_EVERY_SEC)
+        got = _dir_bytes(folder) - before
+        if not thread.is_alive():
+            break
+        if got <= 0:
+            continue
+        if not announced:
+            announced = True
+            total = _repo_bytes(repo_id)
+            size = f" ({_mb(total)})" if total else ""
+            log(f"Downloading the Whisper model {MODEL}{size}. This happens once; later starts reuse it.")
+            first = (time.monotonic(), got)  # speed is measured from here, past the connection setup
+            if total:
+                log(f"  Whisper model: {_mb(got)} of {_mb(total)} ({got / total:.0%})")
+            continue
+        rate = (got - first[1]) / max(time.monotonic() - first[0], 1e-6)
+        if total and total > got:
+            left = ""
+            if rate > 0:
+                eta = (total - got) / rate
+                left = ", under a minute left" if eta < 60 else f", about {eta / 60:.0f} min left"
+            log(f"  Whisper model: {_mb(got)} of {_mb(total)} ({got / total:.0%}){left}")
+        else:
+            log(f"  Whisper model: {_mb(got)} downloaded so far")
+    if "error" in result:
+        raise result["error"]
+    if announced:
+        log(f"Whisper model {MODEL} downloaded in {(time.monotonic() - started) / 60:.1f} min.")
+    return result["path"]
+
+
 def model_path() -> str:
     """Fetch or update the Whisper model files, falling back to the cached
     copy when Hugging Face can't be reached."""
@@ -105,7 +197,7 @@ def model_path() -> str:
         "Model version check only: no audio or transcript text is sent."
     )
     try:
-        return download_model(MODEL)
+        return download_with_progress()
     except ValueError as exc:  # not a known model name
         raise StartupError(
             f"Unknown Whisper model: [whisper] model = {MODEL} ({exc}). Fix it in cuckoo.ini.", config=True
